@@ -861,3 +861,120 @@ CFIC × VoiceShield HackVersion will be considered integration-ready when:
 Building intelligent, modular and scalable voice security infrastructure to protect individuals and organizations against AI-generated voice manipulation and conversational fraud.
 
 **The SAILors — Building Intelligence. Securing Voices.**
+
+
+---
+
+# Unified WebSocket Secure (WSS) Endpoint (`/ws/analyze`)
+
+CFIC provides a single unified WebSocket endpoint at `wss://<api-domain>/ws/analyze` supporting three selectable operating modes:
+
+| Mode | PellaV2 Deepfake Detection | Risk Assessment (LID -> ASR -> RIAS) |
+|---|---|---|
+| `deepfake_detection` | YES | NO |
+| `risk_assessment` | NO | YES |
+| `combined` | YES | YES |
+
+## Authentication
+
+Pass your API key via the `X-API-Key` header (recommended for backend/CLI clients) or the `api_key` query parameter (`wss://<api-domain>/ws/analyze?api_key=<key>`, for browser clients).
+
+## Connection Lifecycle & Protocol
+
+1. **Connect** to `wss://<api-domain>/ws/analyze`.
+2. **Select Mode** by sending a JSON `start` message:
+   ```json
+   {
+     "type": "start",
+     "mode": "combined",
+     "session_id": "optional-client-session-id",
+     "config": {
+       "language": "auto",
+       "sample_rate": 16000,
+       "chunk_duration_ms": 1000,
+       "audio_format": "pcm_s16le",
+       "channels": 1
+     }
+   }
+   ```
+   Server responds with:
+   ```json
+   {
+     "type": "session_started",
+     "session_id": "optional-client-session-id",
+     "mode": "combined",
+     "status": "ready"
+   }
+   ```
+3. **Stream Audio** as sequential binary WebSocket frames (up to `CFIC_WS_MAX_BUFFER_BYTES`, default 10 MiB; sample rate 8000–48000 Hz; `pcm_s16le`, `wav`, `mp3`, `flac`, or `ogg`).
+4. **End Stream** by sending:
+   ```json
+   {
+     "type": "end",
+     "session_id": "optional-client-session-id"
+   }
+   ```
+5. **Receive Updates & Final Result**:
+   - Processing updates: `{"type": "processing", "session_id": "...", "stage": "deepfake_detection", "status": "running"}`
+   - Final result:
+     ```json
+     {
+       "type": "final_result",
+       "session_id": "...",
+       "mode": "combined",
+       "status": "completed",
+       "results": {
+         "deepfake_detection": {"status": "completed", "data": {}},
+         "risk_assessment": {"status": "completed", "data": {}}
+       }
+     }
+     ```
+   In `combined` mode, `status` is `completed` if both succeed, `partial_success` if one succeeds and one fails, or `failed` if both fail.
+
+## Example Clients
+
+### Python (`websockets`)
+```python
+import asyncio, json, websockets
+
+async def run(mode: str = "combined"):
+    uri = "wss://<api-domain>/ws/analyze"
+    headers = {"X-API-Key": "<your-api-key>"}
+    async with websockets.connect(uri, additional_headers=headers) as ws:
+        await ws.send(json.dumps({
+            "type": "start",
+            "mode": mode,
+            "config": {"sample_rate": 16000, "audio_format": "pcm_s16le", "channels": 1},
+        }))
+        print(await ws.recv())  # session_started
+        await ws.send(b"\x00\x00" * 16000)  # 1s of 16kHz mono PCM
+        await ws.send(json.dumps({"type": "end"}))
+        while True:
+            msg = json.loads(await ws.recv())
+            print(msg)
+            if msg.get("type") in ("final_result", "error"):
+                break
+
+asyncio.run(run("deepfake_detection"))
+```
+
+### JavaScript (Browser `WebSocket`)
+```javascript
+const ws = new WebSocket("wss://<api-domain>/ws/analyze?api_key=<your-api-key>");
+ws.onopen = () => {
+  ws.send(JSON.stringify({
+    type: "start",
+    mode: "risk_assessment",
+    config: { sample_rate: 16000, audio_format: "pcm_s16le", channels: 1 }
+  }));
+  ws.send(new Uint8Array(32000)); // 1s PCM chunk
+  ws.send(JSON.stringify({ type: "end" }));
+};
+ws.onmessage = (event) => console.log(JSON.parse(event.data));
+```
+
+## Testing
+
+```bash
+.\.venv\Scripts\python.exe -m pytest api-gateway/tests/integration/test_ws_unified.py -v
+```

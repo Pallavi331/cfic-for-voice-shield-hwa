@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     ws_max_buffer_bytes: int = 10 * 1024 * 1024  # 10 MiB per session buffer
     ws_queue_maxsize: int = 16
     ws_idle_timeout_seconds: float = 60.0
+    ws_processing_timeout_seconds: float = 90.0
+    ws_max_concurrent_sessions: int = 50
     ws_default_window_duration_seconds: float = 5.0
 
     model_config = SettingsConfigDict(

@@ -27,6 +27,7 @@ class CFICInferenceClient:
         chunk_index: int = 0,
         timestamp_start_s: float = 0.0,
         timestamp_end_s: float = 5.0,
+        skip_spoof: bool = False,
     ) -> dict[str, Any]:
         """Dispatch audio chunk to Cloud Inference Orchestrator for full model processing.
         
@@ -59,6 +60,8 @@ class CFICInferenceClient:
             "timestamp_start_s": str(timestamp_start_s),
             "timestamp_end_s": str(timestamp_end_s),
         }
+        if skip_spoof:
+            form_data["skip_spoof"] = "true"
         headers = {"X-Request-ID": request_id} if request_id else {}
 
         try:

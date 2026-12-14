@@ -19,16 +19,11 @@ class TestPellaOrchestratorIntegration:
         assert endpoint_en == "http://model-pellav2:8321"
         assert model_name_en == "pellav2-k12-int8"
 
-    def test_spoof_selector_preserves_regional_fallback_when_pellav2_unconfigured(self, monkeypatch):
+    def test_spoof_selector_raises_when_pellav2_unconfigured(self, monkeypatch):
         monkeypatch.setattr(settings, "pellav2_service_url", "")
-        
-        endpoint_te, model_te = spoof_selector.select_spoof_endpoint("te")
-        assert endpoint_te == settings.vmc_south_service_url
-        assert model_te == "vmc-south"
 
-        endpoint_en, model_en = spoof_selector.select_spoof_endpoint("en")
-        assert endpoint_en == settings.aasist_fallback_service_url
-        assert model_en == "aasist-fallback"
+        with pytest.raises(ValueError, match="INFERENCE_PELLAV2_SERVICE_URL"):
+            spoof_selector.select_spoof_endpoint("te")
 
     @pytest.mark.asyncio
     async def test_pella_client_predict_success(self, monkeypatch):
