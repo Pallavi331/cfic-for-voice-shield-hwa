@@ -6,20 +6,27 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libsndfile1 \
     ffmpeg \
     curl \
+    git \
+    build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir fastapi uvicorn pydantic python-multipart soundfile
+COPY models/asr/indicconformer/telugu/requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir Cython && pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --no-deps git+https://github.com/AI4Bharat/NeMo.git@nemo-v2 \
+    && pip install --no-cache-dir --no-deps "pytorch-lightning==2.0.7" \
+    && sed -i 's|from pytorch_lightning.callbacks.model_checkpoint import ModelCheckpoint, _is_local_file_protocol|from pytorch_lightning.callbacks.model_checkpoint import ModelCheckpoint\n_is_local_file_protocol = lambda p: True|' /usr/local/lib/python3.11/site-packages/nemo/utils/callbacks/nemo_model_checkpoint.py
 
 RUN mkdir -p /app/weights
 
 COPY models/asr/indicconformer/telugu/app ./app
+COPY models/asr/indicconformer/telugu/download_weights.py ./download_weights.py
 
 EXPOSE 8312
 
 ENV PYTHONUNBUFFERED=1
-ENV ASR_TE_USE_MOCK=true
+ENV ASR_TE_USE_MOCK=false
 
-HEALTHCHECK --interval=20s --timeout=5s --start-period=10s --retries=3 \
+HEALTHCHECK --interval=20s --timeout=5s --start-period=60s --retries=3 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8312/health')" || exit 1
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8312"]

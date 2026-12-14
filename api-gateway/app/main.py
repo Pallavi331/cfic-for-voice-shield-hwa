@@ -5,6 +5,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from app.api.routes import router
 from app.api.routes.ws_analyze import router as ws_analyze_router
+from app.api.routes.ws_unified import router as ws_unified_router
 from app.api.v1.router import router as api_v1_router
 from app.core.config import settings
 from app.core.errors import CFICException
@@ -91,3 +92,4 @@ async def root_health() -> HealthResponse:
 app.include_router(router, prefix="/v1")
 app.include_router(api_v1_router, prefix="/api/v1")
 app.include_router(ws_analyze_router)
+app.include_router(ws_unified_router)

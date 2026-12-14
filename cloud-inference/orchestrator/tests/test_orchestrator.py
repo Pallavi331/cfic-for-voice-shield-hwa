@@ -33,15 +33,11 @@ def test_language_router_selection():
 
 
 def test_spoof_selector():
-    # South Indian languages select VMC-South
-    for lang in ["te", "ta", "kn", "ml"]:
+    # All languages route exclusively to PellaV2
+    for lang in ["te", "ta", "kn", "ml", "en", "hi", "mr", "unknown"]:
         url, model = spoof_selector.select_spoof_endpoint(lang)
-        assert model == "vmc-south"
-
-    # English and general fallback select AASIST-L fallback
-    for lang in ["en", "hi", "mr", "unknown"]:
-        url, model = spoof_selector.select_spoof_endpoint(lang)
-        assert model == "aasist-fallback"
+        assert model == "pellav2-k12-int8"
+        assert "8321" in url
 
 
 @pytest.mark.asyncio
@@ -54,7 +50,9 @@ async def test_orchestrator_health():
         assert data["service"] == "cloud-inference-orchestrator"
         assert "lid" in data["backends"]
         assert "asr_en" in data["backends"]
-        assert "vmc_south" in data["backends"]
+        assert "pellav2" in data["backends"]
+        assert "vmc_south" not in data["backends"]
+        assert "aasist_fallback" not in data["backends"]
         assert "rias" in data["backends"]
 
 

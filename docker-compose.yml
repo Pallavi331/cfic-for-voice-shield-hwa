@@ -40,8 +40,6 @@ services:
       - INFERENCE_ASR_TE_SERVICE_URL=http://model-asr-te:8312
       - INFERENCE_ASR_HI_SERVICE_URL=http://model-asr-hi:8313
       - INFERENCE_PELLAV2_SERVICE_URL=http://model-pellav2:8321
-      - INFERENCE_VMC_SOUTH_SERVICE_URL=http://model-vmc-south:8321
-      - INFERENCE_AASIST_FALLBACK_SERVICE_URL=http://model-aasist-fallback:8322
       - INFERENCE_RIAS_SERVICE_URL=http://model-rias-gemma:8331
       - INFERENCE_RIAS_TIMEOUT_SECONDS=30.0
       - INFERENCE_LID_MAX_RETRIES=2
@@ -52,8 +50,6 @@ services:
       - model-asr-te
       - model-asr-hi
       - model-pellav2
-      - model-vmc-south
-      - model-aasist-fallback
       - model-rias-gemma
     networks:
       - cfic-internal-network
@@ -97,7 +93,7 @@ services:
       dockerfile: models/asr/indicconformer/telugu/Dockerfile
     container_name: cfic-model-asr-te
     environment:
-      - ASR_TE_USE_MOCK=${ASR_TE_USE_MOCK:-true}
+      - ASR_TE_USE_MOCK=${ASR_TE_USE_MOCK:-false}
     volumes:
       - ./cloud-inference/models/asr/indicconformer/telugu/weights:/app/weights:ro
     networks:
@@ -109,7 +105,7 @@ services:
       dockerfile: models/asr/indicconformer/hindi/Dockerfile
     container_name: cfic-model-asr-hi
     environment:
-      - ASR_HI_USE_MOCK=${ASR_HI_USE_MOCK:-true}
+      - ASR_HI_USE_MOCK=${ASR_HI_USE_MOCK:-false}
     volumes:
       - ./cloud-inference/models/asr/indicconformer/hindi/weights:/app/weights:ro
     networks:
@@ -136,30 +132,6 @@ services:
       resources:
         limits:
           memory: 8G
-    networks:
-      - cfic-internal-network
-
-  model-vmc-south:
-    build:
-      context: ./cloud-inference
-      dockerfile: models/vmc-south/Dockerfile
-    container_name: cfic-model-vmc-south
-    environment:
-      - VMC_SOUTH_USE_MOCK=${VMC_SOUTH_USE_MOCK:-true}
-    volumes:
-      - ./cloud-inference/models/vmc-south/weights:/app/weights:ro
-    networks:
-      - cfic-internal-network
-
-  model-aasist-fallback:
-    build:
-      context: ./cloud-inference
-      dockerfile: models/aasist-fallback/Dockerfile
-    container_name: cfic-model-aasist-fallback
-    environment:
-      - AASIST_USE_MOCK=${AASIST_USE_MOCK:-true}
-    volumes:
-      - ./cloud-inference/models/aasist-fallback/weights:/app/weights:ro
     networks:
       - cfic-internal-network
 
