@@ -16,7 +16,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.core.concurrency import concurrency_manager
 from app.core.config import settings
-from app.core.security import validate_api_key
+from app.core.security import extract_ws_api_key, validate_api_key
 from app.services.audio_decoder import AudioDecodeError, audio_decoder
 from app.services.deepfake_service import deepfake_service
 from app.services.risk_assessment_service import risk_assessment_service
@@ -117,44 +117,20 @@ async def _run_risk_pipeline(canonical_wav: bytes, request_id: str) -> Dict[str,
     return result.model_dump() if hasattr(result, "model_dump") else dict(result)
 
 
-def _extract_ws_api_key(websocket: WebSocket) -> Optional[str]:
-    """Extract API key from X-API-Key header or api_key query parameter."""
-    header_key = websocket.headers.get("x-api-key") or websocket.headers.get("X-API-Key")
-    if header_key:
-        return header_key
-    return websocket.query_params.get("api_key")
-
-
 @router.websocket("/ws/analyze")
 async def unified_websocket_analyze(websocket: WebSocket) -> None:
     """Unified WebSocket endpoint supporting deepfake_detection, risk_assessment, and combined modes."""
-    await websocket.accept()
-
-    api_key = _extract_ws_api_key(websocket)
+    api_key = extract_ws_api_key(websocket)
     if not validate_api_key(api_key):
-        await _send_json_safe(
-            websocket,
-            {
-                "type": "error",
-                "error_code": "UNAUTHORIZED",
-                "detail": "Missing or invalid API key.",
-            },
-        )
         await websocket.close(code=1008)
         return
 
     async with _sessions_lock:
         if len(_active_sessions) >= settings.ws_max_concurrent_sessions:
-            await _send_json_safe(
-                websocket,
-                {
-                    "type": "error",
-                    "error_code": "MAX_SESSIONS_EXCEEDED",
-                    "detail": "Maximum concurrent WebSocket sessions reached.",
-                },
-            )
             await websocket.close(code=1013)
             return
+
+    await websocket.accept()
 
     session: Optional[UnifiedWSSession] = None
 

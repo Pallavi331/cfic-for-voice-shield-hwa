@@ -1,12 +1,33 @@
 """Configuration settings for CFIC API Gateway."""
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_PLACEHOLDER_API_KEYS = frozenset({
+    "replace-me-for-local-testing",
+    "changeme",
+    "change-me",
+    "default",
+    "secret",
+})
 
 
 class Settings(BaseSettings):
     app_name: str = "CFIC-VoiceShield-API-Gateway"
     environment: str = "development"
-    api_key: str = "replace-me-for-local-testing"
+    api_key: str = ""
+
+    @model_validator(mode="after")
+    def _validate_api_key_for_environment(self) -> "Settings":
+        env = self.environment.strip().lower()
+        if env not in {"development", "dev", "test", "testing", "local"}:
+            key = self.api_key.strip()
+            if not key or key.lower() in _PLACEHOLDER_API_KEYS:
+                raise ValueError(
+                    "CFIC_API_KEY must be explicitly configured with a non-placeholder value "
+                    f"when environment={self.environment!r}."
+                )
+        return self
     rate_limit_requests: int = 30
     rate_limit_window_seconds: int = 60
     max_audio_bytes: int = 25 * 1024 * 1024  # 25 MiB upload limit
