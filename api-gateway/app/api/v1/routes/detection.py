@@ -3,12 +3,14 @@
 from fastapi import APIRouter, Depends, File, Request, UploadFile
 from app.api.routes.analyze import get_request_id, verify_api_key_and_rate_limit
 from app.core.concurrency import concurrency_manager
+from app.core.config import settings
 from app.core.errors import CFICException, ErrorResponse
 from app.schemas.v1_endpoints import DeepfakeDetectionResponse
 from app.services.audio_decoder import AudioDecodeError, audio_decoder
+from app.services.audio_segmenter import extract_pcm_from_wav, segment_canonical_audio
 from app.services.audio_service import audio_service
-from app.services.deepfake_report import build_deepfake_report
-from app.services.deepfake_service import deepfake_service
+from app.services.audio_window_buffer import AudioBufferError
+from app.services.segment_inference import run_segmented_deepfake_inference
 
 router = APIRouter()
 
@@ -51,47 +53,31 @@ async def detect_deepfake(
 
     try:
         canonical = audio_decoder.decode_to_canonical(content)
-        canonical_wav = canonical.wav_bytes
+        pcm_bytes = extract_pcm_from_wav(canonical.wav_bytes)
+        windows = segment_canonical_audio(
+            pcm_bytes=pcm_bytes,
+            sample_rate=16000,
+            channels=1,
+            window_duration_seconds=settings.ws_default_window_duration_seconds,
+        )
     except AudioDecodeError as exc:
         raise CFICException(status_code=exc.status_code, error_code=exc.code, detail=exc.message)
-
-    async with concurrency_manager.acquire_slot():
-        result = await deepfake_service.detect(
-            audio=canonical_wav,
-            filename="audio.wav",
-            content_type="audio/wav",
-            request_id=req_id,
-        )
+    except AudioBufferError as exc:
+        raise CFICException(status_code=400, error_code=exc.code, detail=exc.message)
 
     duration_s = float(getattr(canonical, "duration_seconds", 0.0) or 0.0)
-    result_dict = result.model_dump() if hasattr(result, "model_dump") else dict(result)
-    raw_label = str(result_dict.get("label") or result_dict.get("prediction") or "INCONCLUSIVE").upper()
-    raw_conf = float(result_dict.get("confidence", 0.0))
-    is_deepfake = bool(result_dict.get("is_deepfake", raw_label in {"FAKE", "SPOOF", "SPOOFED"}))
-
-    canonical_report = build_deepfake_report(
-        segment_results=[
-            {
-                "window_index": 0,
-                "start": 0.0,
-                "end": duration_s,
-                "valid_duration": duration_s,
-                "is_partial": False,
-                "result": raw_label,
-                "confidence": raw_conf,
-                "is_deepfake": is_deepfake,
-            }
-        ],
-        audio_metadata={
-            "total_duration_seconds": duration_s,
-            "window_duration_seconds": duration_s,
-            "sample_rate": 16000,
-            "channels": 1,
-            "audio_format": "pcm_s16le",
-        },
-    )
-    if isinstance(result, dict):
-        canonical_report.update({k: v for k, v in result.items() if k not in canonical_report})
+    async with concurrency_manager.acquire_slot():
+        canonical_report = await run_segmented_deepfake_inference(
+            windows=windows,
+            request_id=req_id,
+            audio_metadata={
+                "total_duration_seconds": duration_s,
+                "window_duration_seconds": float(settings.ws_default_window_duration_seconds),
+                "sample_rate": 16000,
+                "channels": 1,
+                "audio_format": "pcm_s16le",
+            },
+        )
 
     return DeepfakeDetectionResponse(
         success=True,
