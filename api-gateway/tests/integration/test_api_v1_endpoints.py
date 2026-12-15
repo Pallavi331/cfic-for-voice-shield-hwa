@@ -45,7 +45,11 @@ def test_detect_valid_audio_calls_pellav2_only():
     body = resp.json()
     assert body["success"] is True
     assert body["task"] == "deepfake_detection"
-    assert body["result"] == {"label": "FAKE", "confidence": 0.982, "is_deepfake": True}
+    assert body["result"]["label"] == "FAKE"
+    assert body["result"]["confidence"] == 0.982
+    assert body["result"]["is_deepfake"] is True
+    assert body["result"]["final_verdict"]["label"] == "FAKE"
+    assert len(body["result"]["segment_predictions"]) == 1
     mock_pella.assert_awaited_once()
     mock_cloud.assert_not_called()
 

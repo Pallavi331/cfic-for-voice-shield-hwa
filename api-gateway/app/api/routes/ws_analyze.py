@@ -10,6 +10,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.core.config import settings
 from app.core.security import extract_ws_api_key, validate_api_key
+from app.services.deepfake_report import build_deepfake_report
 from app.services.audio_window_buffer import AudioBufferError
 from app.services.streaming_session import (
     MaxSessionsExceededError,
@@ -336,6 +337,39 @@ async def websocket_analyze(websocket: WebSocket) -> None:
                     session.completed = True
                     session.processing_state = "completed"
                     completion = build_completion_payload(session)
+                    segs_for_report = [
+                        {
+                            "window_index": s.get("window_index", 0),
+                            "start": s.get("start", 0.0),
+                            "end": s.get("end", 0.0),
+                            "valid_duration": s.get("valid_duration", 0.0),
+                            "is_partial": s.get("is_partial", False),
+                            "result": str(s.get("result", "INCONCLUSIVE")).upper(),
+                            "confidence": float(s.get("confidence", 0.0)),
+                            "is_deepfake": str(s.get("result", "")).upper() in {"FAKE", "SPOOF", "SPOOFED"},
+                        }
+                        for s in completion.get("segments", [])
+                        if str(s.get("status", "completed")) != "failed"
+                    ]
+                    failed_for_report = [
+                        s for s in completion.get("segments", [])
+                        if str(s.get("status", "")) == "failed"
+                    ]
+                    canonical_report = build_deepfake_report(
+                        segment_results=segs_for_report,
+                        audio_metadata={
+                            "total_duration_seconds": completion.get("actual_audio_duration", 0.0),
+                            "window_duration_seconds": float(getattr(session.buffer, "window_duration", settings.ws_default_window_duration_seconds)),
+                            "sample_rate": session.buffer.sample_rate,
+                            "channels": session.buffer.channels,
+                            "audio_format": "pcm_s16le",
+                        },
+                        failed_segments=failed_for_report,
+                    )
+                    completion["final_verdict"] = canonical_report["final_verdict"]
+                    completion["audio_analysis"] = canonical_report["audio_analysis"]
+                    completion["segment_predictions"] = canonical_report["segment_predictions"]
+                    completion["summary"] = canonical_report["summary"]
                     await _send_json_safe(websocket, completion)
                     logger.info(
                         "ws_session_completed",

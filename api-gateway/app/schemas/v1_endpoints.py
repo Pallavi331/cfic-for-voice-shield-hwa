@@ -1,11 +1,13 @@
 """Pydantic schemas for the three-endpoint /api/v1 architecture."""
 
 from typing import Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class DeepfakeDetectionResult(BaseModel):
     """Deepfake detection result from PellaV2."""
+
+    model_config = ConfigDict(extra="allow")
 
     label: Literal["FAKE", "GENUINE", "INCONCLUSIVE"] = Field(
         ..., description="Predicted authenticity label"

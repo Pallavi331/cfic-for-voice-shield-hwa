@@ -17,6 +17,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from app.core.concurrency import concurrency_manager
 from app.core.config import settings
 from app.core.security import extract_ws_api_key, validate_api_key
+from app.services.deepfake_report import build_deepfake_report
 from app.services.audio_decoder import AudioDecodeError, audio_decoder
 from app.services.audio_window_buffer import (
     SUPPORTED_SAMPLE_RATES,
@@ -257,40 +258,17 @@ def _aggregate_deepfake_segments(session: UnifiedWSSession) -> tuple[Dict[str, A
             by_index[idx] = chosen
 
     ordered_segments = [by_index[k] for k in sorted(by_index.keys())]
-
-    if len(ordered_segments) == 1 and not session.failed_windows and not conflicts:
-        seg = ordered_segments[0]
-        return {
-            "status": "completed",
-            "data": {
-                "label": seg["result"],
-                "confidence": seg["confidence"],
-                "is_deepfake": seg["is_deepfake"],
-            },
-        }, True
-
-    any_fake = any(s["is_deepfake"] for s in ordered_segments)
-    if any_fake:
-        fake_confs = [s["confidence"] for s in ordered_segments if s["is_deepfake"]]
-        label = "FAKE"
-        confidence = round(max(fake_confs), 4)
-    else:
-        non_fake_labels = [str(s["result"]).upper() for s in ordered_segments]
-        label = "GENUINE" if non_fake_labels and all(lbl == "GENUINE" for lbl in non_fake_labels) else "INCONCLUSIVE"
-        confs = [s["confidence"] for s in ordered_segments]
-        confidence = round(max(confs) if confs else 0.0, 4)
-
-    data: Dict[str, Any] = {
-        "label": label,
-        "confidence": confidence,
-        "is_deepfake": any_fake,
-        "windows_processed": len(ordered_segments),
-        "failed_windows": len(session.failed_windows),
-        "segments": ordered_segments,
-    }
-    if conflicts:
-        data["conflicts"] = conflicts
-
+    data = build_deepfake_report(
+        segment_results=ordered_segments,
+        audio_metadata={
+            "window_duration_seconds": float(settings.ws_default_window_duration_seconds),
+            "sample_rate": session.sample_rate,
+            "channels": session.channels,
+            "audio_format": session.audio_format,
+        },
+        failed_segments=session.failed_windows,
+        conflicts=conflicts or None,
+    )
     return {"status": "completed", "data": data}, True
 
 
