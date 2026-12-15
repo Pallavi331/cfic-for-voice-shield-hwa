@@ -258,17 +258,6 @@ def _aggregate_deepfake_segments(session: UnifiedWSSession) -> tuple[Dict[str, A
 
     ordered_segments = [by_index[k] for k in sorted(by_index.keys())]
 
-    if len(ordered_segments) == 1 and not session.failed_windows and not conflicts:
-        seg = ordered_segments[0]
-        return {
-            "status": "completed",
-            "data": {
-                "label": seg["result"],
-                "confidence": seg["confidence"],
-                "is_deepfake": seg["is_deepfake"],
-            },
-        }, True
-
     any_fake = any(s["is_deepfake"] for s in ordered_segments)
     if any_fake:
         fake_confs = [s["confidence"] for s in ordered_segments if s["is_deepfake"]]
@@ -280,10 +269,63 @@ def _aggregate_deepfake_segments(session: UnifiedWSSession) -> tuple[Dict[str, A
         confs = [s["confidence"] for s in ordered_segments]
         confidence = round(max(confs) if confs else 0.0, 4)
 
+    risk_level = "HIGH" if any_fake else ("LOW" if label == "GENUINE" else "MEDIUM")
+    segment_predictions: list[Dict[str, Any]] = []
+    for s in ordered_segments:
+        segment_predictions.append({
+            "segment_id": int(s.get("window_index", 0)) + 1,
+            "start_time": float(s.get("start", 0.0)),
+            "end_time": float(s.get("end", 0.0)),
+            "duration_seconds": float(s.get("valid_duration", 0.0)),
+            "label": str(s.get("result", "INCONCLUSIVE")).upper(),
+            "confidence": float(s.get("confidence", 0.0)),
+            "is_deepfake": bool(s.get("is_deepfake", False)),
+            "status": "completed",
+        })
+    for fw in session.failed_windows:
+        segment_predictions.append({
+            "segment_id": int(fw.get("window_index", 0)) + 1,
+            "start_time": float(fw.get("start", 0.0)),
+            "end_time": float(fw.get("end", 0.0)),
+            "duration_seconds": round(float(fw.get("end", 0.0)) - float(fw.get("start", 0.0)), 4),
+            "label": "FAILED",
+            "confidence": None,
+            "is_deepfake": None,
+            "status": "failed",
+            "error_code": "INFERENCE_ERROR",
+        })
+    segment_predictions.sort(key=lambda item: (item["start_time"], item["segment_id"]))
+
+    fake_count = sum(1 for s in ordered_segments if s["is_deepfake"])
+    genuine_count = sum(1 for s in ordered_segments if not s["is_deepfake"] and str(s["result"]).upper() == "GENUINE")
+    total_duration = max((s["end_time"] for s in segment_predictions), default=0.0)
+
     data: Dict[str, Any] = {
         "label": label,
         "confidence": confidence,
         "is_deepfake": any_fake,
+        "final_verdict": {
+            "label": label,
+            "confidence": confidence,
+            "is_deepfake": any_fake,
+            "risk_level": risk_level,
+        },
+        "audio_analysis": {
+            "total_duration_seconds": total_duration,
+            "total_segments": len(segment_predictions),
+            "processed_segments": len(ordered_segments),
+            "failed_segments": len(session.failed_windows),
+            "window_duration_seconds": float(settings.ws_default_window_duration_seconds),
+            "sample_rate": session.sample_rate,
+            "channels": session.channels,
+            "audio_format": session.audio_format,
+        },
+        "segment_predictions": segment_predictions,
+        "summary": {
+            "fake_segments": fake_count,
+            "genuine_segments": genuine_count,
+            "failed_segments": len(session.failed_windows),
+        },
         "windows_processed": len(ordered_segments),
         "failed_windows": len(session.failed_windows),
         "segments": ordered_segments,
