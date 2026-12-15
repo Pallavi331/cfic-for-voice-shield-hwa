@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 
+from app.core.config import settings
 from app.main import app
 
 
@@ -36,7 +37,7 @@ def test_ws_7s_stream_one_complete_one_partial():
             _mock_inference_response(1, "FAKE", 0.99),
         ]
 
-        with client.websocket_connect("/ws/v1/analyze") as ws:
+        with client.websocket_connect("/ws/v1/analyze", headers={"X-API-Key": settings.api_key}) as ws:
             ws.send_json({
                 "type": "start",
                 "session_id": "test_7s",
@@ -76,7 +77,7 @@ def test_ws_7s_stream_one_complete_one_partial():
 
 def test_ws_empty_stream():
     client = TestClient(app)
-    with client.websocket_connect("/ws/v1/analyze") as ws:
+    with client.websocket_connect("/ws/v1/analyze", headers={"X-API-Key": settings.api_key}) as ws:
         ws.send_json({"type": "start", "session_id": "test_empty"})
         ready = ws.receive_json()
         assert ready["type"] == "ready"
@@ -89,13 +90,13 @@ def test_ws_empty_stream():
 
 def test_ws_invalid_start_and_format():
     client = TestClient(app)
-    with client.websocket_connect("/ws/v1/analyze") as ws:
+    with client.websocket_connect("/ws/v1/analyze", headers={"X-API-Key": settings.api_key}) as ws:
         ws.send_text("not-json")
         err = ws.receive_json()
         assert err["type"] == "error"
         assert err["error_code"] == "MALFORMED_JSON"
 
-    with client.websocket_connect("/ws/v1/analyze") as ws:
+    with client.websocket_connect("/ws/v1/analyze", headers={"X-API-Key": settings.api_key}) as ws:
         ws.send_json({"type": "start", "session_id": "bad_fmt", "audio_format": "mp3"})
         err = ws.receive_json()
         assert err["type"] == "error"
@@ -104,11 +105,11 @@ def test_ws_invalid_start_and_format():
 
 def test_ws_duplicate_session_id():
     client = TestClient(app)
-    with client.websocket_connect("/ws/v1/analyze") as ws1:
+    with client.websocket_connect("/ws/v1/analyze", headers={"X-API-Key": settings.api_key}) as ws1:
         ws1.send_json({"type": "start", "session_id": "dup_sess"})
         assert ws1.receive_json()["type"] == "ready"
 
-        with client.websocket_connect("/ws/v1/analyze") as ws2:
+        with client.websocket_connect("/ws/v1/analyze", headers={"X-API-Key": settings.api_key}) as ws2:
             ws2.send_json({"type": "start", "session_id": "dup_sess"})
             err = ws2.receive_json()
             assert err["type"] == "error"

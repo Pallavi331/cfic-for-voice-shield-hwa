@@ -10,8 +10,8 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - CFIC_ENV=development
-      - CFIC_API_KEY=${CFIC_API_KEY:-replace-me-for-local-testing}
+      - CFIC_ENVIRONMENT=${CFIC_ENVIRONMENT:-development}
+      - CFIC_API_KEY=${CFIC_API_KEY:?CFIC_API_KEY must be set}
       - CFIC_CLOUD_INFERENCE_URL=http://cloud-inference-orchestrator:8200
       - CFIC_CLOUD_INFERENCE_TIMEOUT=60.0
       - CFIC_REQUEST_TIMEOUT_SECONDS=60.0

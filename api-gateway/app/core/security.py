@@ -2,7 +2,7 @@
 
 import hashlib
 import secrets
-from fastapi import Request
+from fastapi import Request, WebSocket
 from app.core.config import settings
 from app.core.errors import UnauthorizedException
 
@@ -31,6 +31,11 @@ def get_api_key_fingerprint(api_key: str | None) -> str:
 def extract_api_key(request: Request) -> str | None:
     """Extract X-API-Key from request headers."""
     return request.headers.get("X-API-Key")
+
+
+def extract_ws_api_key(websocket: WebSocket) -> str | None:
+    """Extract X-API-Key from WebSocket upgrade headers (never query parameters)."""
+    return websocket.headers.get("X-API-Key")
 
 
 def enforce_api_key_auth(request: Request) -> str:

@@ -1,7 +1,7 @@
 """Audio analysis ingestion and orchestration routes."""
 
 import uuid
-from fastapi import APIRouter, Depends, File, Header, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Request, UploadFile, status
 from app.core.concurrency import concurrency_manager
 from app.core.config import settings
 from app.core.errors import RateLimitExceededException, UnauthorizedException
@@ -61,7 +61,12 @@ async def analyze(
     """Accept an audio recording from VoiceShield, dispatch downstream analysis, and return decision outcome."""
     req_id = get_request_id(request)
 
-    content = await file.read()
+    content = await file.read(settings.max_audio_bytes + 1)
+    if len(content) > settings.max_audio_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Audio payload exceeds maximum allowed size of {settings.max_audio_bytes} bytes.",
+        )
     filename = file.filename or "audio.wav"
     content_type = file.content_type or "audio/wav"
 

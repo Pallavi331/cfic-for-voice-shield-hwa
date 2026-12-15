@@ -38,18 +38,14 @@ def _mock_risk_result() -> RiskAssessmentResult:
 
 class TestUnifiedWSAuthAndModeSelection:
     def test_missing_api_key_rejected(self):
-        with client.websocket_connect("/ws/analyze") as ws:
-            err = ws.receive_json()
-            assert err["type"] == "error"
-            assert err["error_code"] == "UNAUTHORIZED"
+        with pytest.raises(Exception):
+            with client.websocket_connect("/ws/analyze"):
+                pass
 
-    def test_query_param_api_key_accepted(self):
-        with client.websocket_connect(f"/ws/analyze?api_key={settings.api_key}") as ws:
-            ws.send_json({"type": "start", "mode": "deepfake_detection"})
-            started = ws.receive_json()
-            assert started["type"] == "session_started"
-            assert started["mode"] == "deepfake_detection"
-            assert started["status"] == "ready"
+    def test_query_param_api_key_rejected(self):
+        with pytest.raises(Exception):
+            with client.websocket_connect(f"/ws/analyze?api_key={settings.api_key}"):
+                pass
 
     def test_invalid_mode_rejected(self):
         with client.websocket_connect("/ws/analyze", headers=VALID_HEADERS) as ws:

@@ -9,6 +9,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.core.config import settings
+from app.core.security import extract_ws_api_key, validate_api_key
 from app.services.audio_window_buffer import AudioBufferError
 from app.services.streaming_session import (
     StreamingSession,
@@ -95,6 +96,11 @@ async def _inference_worker(
 @router.websocket("/ws/v1/analyze")
 async def websocket_analyze(websocket: WebSocket) -> None:
     """WebSocket endpoint for real-time 5-second windowed audio streaming."""
+    api_key = extract_ws_api_key(websocket)
+    if not validate_api_key(api_key):
+        await websocket.close(code=1008)
+        return
+
     await websocket.accept()
 
     session: Optional[StreamingSession] = None
