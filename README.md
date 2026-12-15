@@ -222,7 +222,7 @@ wss://cfic-api.yuvatejasainadh.me/ws/analyze
 ws://localhost:8000/ws/analyze
 ```
 
-The WebSocket implementation supports real-time audio delivery, chunk buffering, and incremental inference.
+The WebSocket implementation supports real-time audio delivery, 5-second PCM chunk buffering, and incremental inference (`prediction` and `progress` events emitted before `end` for `pcm_s16le` in `deepfake_detection` and `combined` modes, plus `final_result` on `end`). Risk-only (`risk_assessment`) and non-PCM container formats (`wav`, `mp3`, `flac`, `ogg`) are evaluated on `end`. The legacy `/ws/v1/analyze` endpoint is also preserved for Cloud Inference Orchestrator windowed streaming.
 
 There is no audio recording or file-upload workflow in the VoiceShield streaming integration.
 

@@ -24,10 +24,10 @@ class ConcurrencyManager:
         self.max_queue = max_queue
         self.queue_timeout = queue_timeout
 
-        self._semaphore = asyncio.Semaphore(0)
-        self._lock = asyncio.Lock()
+        self._cond = asyncio.Condition()
         self._active_count = 0
         self._waiting_count = 0
+        self._cleanup_tasks: set[asyncio.Task[None]] = set()
 
         # Diagnostics & Metrics
         self.total_processed = 0
@@ -59,27 +59,35 @@ class ConcurrencyManager:
 
     def reset(self) -> None:
         """Reset concurrency manager state (useful in test teardowns)."""
-        self._semaphore = asyncio.Semaphore(0)
+        self._cond = asyncio.Condition()
         self._active_count = 0
         self._waiting_count = 0
+        self._cleanup_tasks = set()
         self.total_processed = 0
         self.total_rejected = 0
         self.total_timeouts = 0
 
+    async def _release_slot(self) -> None:
+        """Release an acquired execution slot and wake one waiting task if needed."""
+        async with self._cond:
+            self._active_count -= 1
+            self.total_processed += 1
+            if self._waiting_count > 0:
+                self._cond.notify(1)
+
     @asynccontextmanager
     async def acquire_slot(self) -> AsyncGenerator[float, None]:
         """Context manager acquiring an execution slot under bounded concurrency.
-        
+
         Yields queue_wait_ms (time spent waiting in queue).
         Raises ServiceOverloadedException (503) if queue capacity is exceeded.
         Raises QueueTimeoutException (504) if waiting exceeds timeout.
         """
         queue_start = time.perf_counter()
 
-        async with self._lock:
+        async with self._cond:
             if self._active_count < self.max_concurrency:
                 self._active_count += 1
-                slot_acquired = True
             else:
                 if self._waiting_count >= self.max_queue:
                     self.total_rejected += 1
@@ -91,22 +99,30 @@ class ConcurrencyManager:
                         retry_after=5,
                         detail=f"Inference queue at capacity ({self._waiting_count}/{self.max_queue}). Please retry shortly.",
                     )
-                self._waiting_count += 1
-                slot_acquired = False
 
-        if not slot_acquired:
-            try:
-                await asyncio.wait_for(self._semaphore.acquire(), timeout=self.queue_timeout)
-            except asyncio.TimeoutError:
-                async with self._lock:
+                self._waiting_count += 1
+                deadline = time.monotonic() + self.queue_timeout
+                try:
+                    while self._active_count >= self.max_concurrency:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise asyncio.TimeoutError
+                        await asyncio.wait_for(self._cond.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
                     self._waiting_count -= 1
                     self.total_timeouts += 1
-                logger.warning(f"Inference queue timeout after {self.queue_timeout}s.")
-                raise QueueTimeoutException(
-                    f"Request timed out after {self.queue_timeout}s waiting for an inference execution slot."
-                )
+                    if self._active_count < self.max_concurrency and self._waiting_count > 0:
+                        self._cond.notify(1)
+                    logger.warning(f"Inference queue timeout after {self.queue_timeout}s.")
+                    raise QueueTimeoutException(
+                        f"Request timed out after {self.queue_timeout}s waiting for an inference execution slot."
+                    )
+                except BaseException:
+                    self._waiting_count -= 1
+                    if self._active_count < self.max_concurrency and self._waiting_count > 0:
+                        self._cond.notify(1)
+                    raise
 
-            async with self._lock:
                 self._waiting_count -= 1
                 self._active_count += 1
 
@@ -115,11 +131,14 @@ class ConcurrencyManager:
         try:
             yield queue_wait_ms
         finally:
-            async with self._lock:
-                self._active_count -= 1
-                self.total_processed += 1
-                if self._waiting_count > 0:
-                    self._semaphore.release()
+            release_task = asyncio.create_task(self._release_slot())
+            self._cleanup_tasks.add(release_task)
+            release_task.add_done_callback(self._cleanup_tasks.discard)
+            try:
+                await asyncio.shield(release_task)
+            except asyncio.CancelledError:
+                # Re-raise cancellation to the caller while release_task finishes in background.
+                raise
 
 
 # Default global concurrency manager configured from application settings
