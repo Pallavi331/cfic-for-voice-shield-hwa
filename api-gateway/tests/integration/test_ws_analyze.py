@@ -126,7 +126,7 @@ def test_ws_v1_incremental_prediction_before_end():
     with patch("app.services.streaming_session.cfic_client.run_inference", new_callable=AsyncMock) as mock_inf:
         mock_inf.return_value = _mock_inference_response(0, "GENUINE", 0.96)
 
-        with client.websocket_connect("/ws/v1/analyze") as ws:
+        with client.websocket_connect("/ws/v1/analyze", headers={"X-API-Key": settings.api_key}) as ws:
             ws.send_json({"type": "start", "session_id": "v1_pre_end"})
             assert ws.receive_json()["type"] == "ready"
 
@@ -157,7 +157,7 @@ def test_ws_v1_failed_window_continues_subsequent_windows():
             _mock_inference_response(1, "FAKE", 0.94),
         ]
 
-        with client.websocket_connect("/ws/v1/analyze") as ws:
+        with client.websocket_connect("/ws/v1/analyze", headers={"X-API-Key": settings.api_key}) as ws:
             ws.send_json({"type": "start", "session_id": "v1_fail_cont"})
             assert ws.receive_json()["type"] == "ready"
 
@@ -184,7 +184,7 @@ def test_ws_v1_invalid_numeric_start_config():
     from app.services.streaming_session import session_manager
 
     client = TestClient(app)
-    with client.websocket_connect("/ws/v1/analyze") as ws:
+    with client.websocket_connect("/ws/v1/analyze", headers={"X-API-Key": settings.api_key}) as ws:
         ws.send_json({"type": "start", "session_id": "bad_cfg", "sample_rate": "not-an-int"})
         err = ws.receive_json()
         assert err["type"] == "error"
@@ -196,7 +196,7 @@ def test_ws_v1_empty_chunk_rejected_and_cleaned():
     from app.services.streaming_session import session_manager
 
     client = TestClient(app)
-    with client.websocket_connect("/ws/v1/analyze") as ws:
+    with client.websocket_connect("/ws/v1/analyze", headers={"X-API-Key": settings.api_key}) as ws:
         ws.send_json({"type": "start", "session_id": "empty_chk"})
         assert ws.receive_json()["type"] == "ready"
         ws.send_bytes(b"")
@@ -229,11 +229,11 @@ def test_ws_v1_concurrent_session_limit_and_race():
     # 2. WebSocket endpoint enforcement
     client = TestClient(app)
     with patch.object(settings, "ws_max_concurrent_sessions", 1):
-        with client.websocket_connect("/ws/v1/analyze") as ws1:
+        with client.websocket_connect("/ws/v1/analyze", headers={"X-API-Key": settings.api_key}) as ws1:
             ws1.send_json({"type": "start", "session_id": "lim_1"})
             assert ws1.receive_json()["type"] == "ready"
 
-            with client.websocket_connect("/ws/v1/analyze") as ws2:
+            with client.websocket_connect("/ws/v1/analyze", headers={"X-API-Key": settings.api_key}) as ws2:
                 ws2.send_json({"type": "start", "session_id": "lim_2"})
                 err = ws2.receive_json()
                 assert err["type"] == "error"
@@ -246,7 +246,7 @@ def test_ws_v1_concurrent_session_limit_and_race():
 
 def test_ws_v1_unknown_control_and_duplicate_start():
     client = TestClient(app)
-    with client.websocket_connect("/ws/v1/analyze") as ws:
+    with client.websocket_connect("/ws/v1/analyze", headers={"X-API-Key": settings.api_key}) as ws:
         ws.send_json({"type": "start", "session_id": "ctrl_v1"})
         assert ws.receive_json()["type"] == "ready"
 
@@ -272,7 +272,7 @@ def test_ws_v1_mid_stream_idle_timeout_closes_1008():
 
     client = TestClient(app)
     with patch.object(settings, "ws_idle_timeout_seconds", 0.05):
-        with client.websocket_connect("/ws/v1/analyze") as ws:
+        with client.websocket_connect("/ws/v1/analyze", headers={"X-API-Key": settings.api_key}) as ws:
             ws.send_json({"type": "start", "session_id": "idle_v1"})
             assert ws.receive_json()["type"] == "ready"
             err = ws.receive_json()
@@ -296,7 +296,7 @@ def test_ws_v1_all_windows_fail():
             RuntimeError("Failure on window 1"),
         ]
 
-        with client.websocket_connect("/ws/v1/analyze") as ws:
+        with client.websocket_connect("/ws/v1/analyze", headers={"X-API-Key": settings.api_key}) as ws:
             ws.send_json({"type": "start", "session_id": "v1_all_fail"})
             assert ws.receive_json()["type"] == "ready"
             ws.send_bytes(pcm_10s)
@@ -333,7 +333,7 @@ def test_ws_v1_partial_failure_fake_confidence_not_inflated_by_genuine():
             genuine_resp,
         ]
 
-        with client.websocket_connect("/ws/v1/analyze") as ws:
+        with client.websocket_connect("/ws/v1/analyze", headers={"X-API-Key": settings.api_key}) as ws:
             ws.send_json({"type": "start", "session_id": "v1_partial_conf"})
             assert ws.receive_json()["type"] == "ready"
             ws.send_bytes(pcm_15s)
