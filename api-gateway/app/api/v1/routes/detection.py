@@ -7,6 +7,7 @@ from app.core.errors import CFICException, ErrorResponse
 from app.schemas.v1_endpoints import DeepfakeDetectionResponse
 from app.services.audio_decoder import AudioDecodeError, audio_decoder
 from app.services.audio_service import audio_service
+from app.services.deepfake_report import build_deepfake_report
 from app.services.deepfake_service import deepfake_service
 
 router = APIRouter()
@@ -62,8 +63,38 @@ async def detect_deepfake(
             request_id=req_id,
         )
 
+    duration_s = float(getattr(canonical, "duration_seconds", 0.0) or 0.0)
+    result_dict = result.model_dump() if hasattr(result, "model_dump") else dict(result)
+    raw_label = str(result_dict.get("label") or result_dict.get("prediction") or "INCONCLUSIVE").upper()
+    raw_conf = float(result_dict.get("confidence", 0.0))
+    is_deepfake = bool(result_dict.get("is_deepfake", raw_label in {"FAKE", "SPOOF", "SPOOFED"}))
+
+    canonical_report = build_deepfake_report(
+        segment_results=[
+            {
+                "window_index": 0,
+                "start": 0.0,
+                "end": duration_s,
+                "valid_duration": duration_s,
+                "is_partial": False,
+                "result": raw_label,
+                "confidence": raw_conf,
+                "is_deepfake": is_deepfake,
+            }
+        ],
+        audio_metadata={
+            "total_duration_seconds": duration_s,
+            "window_duration_seconds": duration_s,
+            "sample_rate": 16000,
+            "channels": 1,
+            "audio_format": "pcm_s16le",
+        },
+    )
+    if isinstance(result, dict):
+        canonical_report.update({k: v for k, v in result.items() if k not in canonical_report})
+
     return DeepfakeDetectionResponse(
         success=True,
         task="deepfake_detection",
-        result=result,
+        result=canonical_report,
     )

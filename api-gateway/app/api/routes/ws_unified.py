@@ -17,6 +17,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from app.core.concurrency import concurrency_manager
 from app.core.config import settings
 from app.core.security import extract_ws_api_key, validate_api_key
+from app.services.deepfake_report import build_deepfake_report
 from app.services.audio_decoder import AudioDecodeError, audio_decoder
 from app.services.audio_window_buffer import (
     SUPPORTED_SAMPLE_RATES,
@@ -257,82 +258,17 @@ def _aggregate_deepfake_segments(session: UnifiedWSSession) -> tuple[Dict[str, A
             by_index[idx] = chosen
 
     ordered_segments = [by_index[k] for k in sorted(by_index.keys())]
-
-    any_fake = any(s["is_deepfake"] for s in ordered_segments)
-    if any_fake:
-        fake_confs = [s["confidence"] for s in ordered_segments if s["is_deepfake"]]
-        label = "FAKE"
-        confidence = round(max(fake_confs), 4)
-    else:
-        non_fake_labels = [str(s["result"]).upper() for s in ordered_segments]
-        label = "GENUINE" if non_fake_labels and all(lbl == "GENUINE" for lbl in non_fake_labels) else "INCONCLUSIVE"
-        confs = [s["confidence"] for s in ordered_segments]
-        confidence = round(max(confs) if confs else 0.0, 4)
-
-    risk_level = "HIGH" if any_fake else ("LOW" if label == "GENUINE" else "MEDIUM")
-    segment_predictions: list[Dict[str, Any]] = []
-    for s in ordered_segments:
-        segment_predictions.append({
-            "segment_id": int(s.get("window_index", 0)) + 1,
-            "start_time": float(s.get("start", 0.0)),
-            "end_time": float(s.get("end", 0.0)),
-            "duration_seconds": float(s.get("valid_duration", 0.0)),
-            "label": str(s.get("result", "INCONCLUSIVE")).upper(),
-            "confidence": float(s.get("confidence", 0.0)),
-            "is_deepfake": bool(s.get("is_deepfake", False)),
-            "status": "completed",
-        })
-    for fw in session.failed_windows:
-        segment_predictions.append({
-            "segment_id": int(fw.get("window_index", 0)) + 1,
-            "start_time": float(fw.get("start", 0.0)),
-            "end_time": float(fw.get("end", 0.0)),
-            "duration_seconds": round(float(fw.get("end", 0.0)) - float(fw.get("start", 0.0)), 4),
-            "label": "FAILED",
-            "confidence": None,
-            "is_deepfake": None,
-            "status": "failed",
-            "error_code": "INFERENCE_ERROR",
-        })
-    segment_predictions.sort(key=lambda item: (item["start_time"], item["segment_id"]))
-
-    fake_count = sum(1 for s in ordered_segments if s["is_deepfake"])
-    genuine_count = sum(1 for s in ordered_segments if not s["is_deepfake"] and str(s["result"]).upper() == "GENUINE")
-    total_duration = max((s["end_time"] for s in segment_predictions), default=0.0)
-
-    data: Dict[str, Any] = {
-        "label": label,
-        "confidence": confidence,
-        "is_deepfake": any_fake,
-        "final_verdict": {
-            "label": label,
-            "confidence": confidence,
-            "is_deepfake": any_fake,
-            "risk_level": risk_level,
-        },
-        "audio_analysis": {
-            "total_duration_seconds": total_duration,
-            "total_segments": len(segment_predictions),
-            "processed_segments": len(ordered_segments),
-            "failed_segments": len(session.failed_windows),
+    data = build_deepfake_report(
+        segment_results=ordered_segments,
+        audio_metadata={
             "window_duration_seconds": float(settings.ws_default_window_duration_seconds),
             "sample_rate": session.sample_rate,
             "channels": session.channels,
             "audio_format": session.audio_format,
         },
-        "segment_predictions": segment_predictions,
-        "summary": {
-            "fake_segments": fake_count,
-            "genuine_segments": genuine_count,
-            "failed_segments": len(session.failed_windows),
-        },
-        "windows_processed": len(ordered_segments),
-        "failed_windows": len(session.failed_windows),
-        "segments": ordered_segments,
-    }
-    if conflicts:
-        data["conflicts"] = conflicts
-
+        failed_segments=session.failed_windows,
+        conflicts=conflicts or None,
+    )
     return {"status": "completed", "data": data}, True
 
 
