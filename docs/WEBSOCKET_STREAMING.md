@@ -1,7 +1,9 @@
-# WebSocket Real-Time Audio Streaming (`/ws/v1/analyze`)
+# WebSocket Real-Time Audio Streaming (`/ws/analyze` & `/ws/v1/analyze`)
 
 ## Overview
-The `/ws/v1/analyze` endpoint enables real-time binary audio streaming with automatic segmentation into exact 5-second inference windows, incremental spoof/risk predictions, and global result aggregation using the existing Cloud Inference Orchestrator and PellaV2/ASR/RIAS pipeline.
+VoiceShield provides two WebSocket streaming endpoints:
+1. **`/ws/analyze`** (Primary authenticated unified endpoint): Supports `deepfake_detection`, `risk_assessment`, and `combined` modes (`X-API-Key` header or `api_key` query parameter). For `pcm_s16le` streams in `deepfake_detection` and `combined` modes, it segments audio into 5-second windows via `AudioWindowBuffer` and streams incremental `window_received`, `prediction`, and `progress` events **before** `end` is received, followed by `processing` and `final_result` at `end`. Non-PCM formats (`wav`, `mp3`, `flac`, `ogg`) and `risk_assessment` mode process the assembled stream on `end`.
+2. **`/ws/v1/analyze`** (5-second windowed cloud orchestrator endpoint): Real-time `pcm_s16le` binary audio streaming with automatic segmentation into 5-second inference windows, incremental `prediction`/`progress` events, and `completed` summary via the Cloud Inference Orchestrator.
 
 ## Connection Lifecycle
 1. **Connect** to `ws://localhost:8000/ws/v1/analyze` (or `wss://<your-cloudflare-domain>/ws/v1/analyze`).

@@ -18,6 +18,12 @@ from app.core.concurrency import concurrency_manager
 from app.core.config import settings
 from app.core.security import extract_ws_api_key, validate_api_key
 from app.services.audio_decoder import AudioDecodeError, audio_decoder
+from app.services.audio_window_buffer import (
+    SUPPORTED_SAMPLE_RATES,
+    AudioBufferError,
+    AudioWindow,
+    AudioWindowBuffer,
+)
 from app.services.deepfake_service import deepfake_service
 from app.services.risk_assessment_service import risk_assessment_service
 
@@ -47,12 +53,18 @@ class UnifiedWSSession:
     chunk_count: int = 0
     total_bytes: int = 0
     end_received: bool = False
+    emit_incremental_events: bool = True
+    window_buffer: Optional[AudioWindowBuffer] = None
+    window_queue: Optional[asyncio.Queue[Optional[AudioWindow]]] = None
+    segment_predictions: list[Dict[str, Any]] = field(default_factory=list)
+    failed_windows: list[Dict[str, Any]] = field(default_factory=list)
     spool: tempfile.SpooledTemporaryFile = field(
         default_factory=lambda: tempfile.SpooledTemporaryFile(max_size=1024 * 1024)
     )
 
-    def append_chunk(self, chunk: bytes) -> None:
-        self.spool.write(chunk)
+    def append_chunk(self, chunk: bytes, write_spool: bool = True) -> None:
+        if write_spool:
+            self.spool.write(chunk)
         self.chunk_count += 1
         self.total_bytes += len(chunk)
 
@@ -61,6 +73,8 @@ class UnifiedWSSession:
         return self.spool.read()
 
     def close(self) -> None:
+        if self.window_buffer is not None:
+            self.window_buffer.clear()
         try:
             self.spool.close()
         except Exception:
@@ -117,6 +131,169 @@ async def _run_risk_pipeline(canonical_wav: bytes, request_id: str) -> Dict[str,
     return result.model_dump() if hasattr(result, "model_dump") else dict(result)
 
 
+async def _unified_window_worker(websocket: WebSocket, session: UnifiedWSSession) -> None:
+    """Background worker consuming 5s PCM windows and streaming incremental deepfake predictions."""
+    assert session.window_queue is not None
+    assert session.window_buffer is not None
+    try:
+        while True:
+            window = await session.window_queue.get()
+            if window is None:
+                session.window_queue.task_done()
+                break
+
+            try:
+                async with concurrency_manager.acquire_slot():
+                    data = await asyncio.wait_for(
+                        _run_deepfake_pipeline(window.wav_bytes, session.request_id),
+                        timeout=settings.ws_processing_timeout_seconds,
+                    )
+                segment = {
+                    "window_index": window.window_index,
+                    "start": window.start_seconds,
+                    "end": window.end_seconds,
+                    "valid_duration": window.valid_duration_seconds,
+                    "is_partial": window.is_partial,
+                    "result": data.get("label", "INCONCLUSIVE"),
+                    "confidence": float(data.get("confidence", 0.0)),
+                    "is_deepfake": bool(data.get("is_deepfake", False)),
+                }
+                session.segment_predictions.append(segment)
+                if session.emit_incremental_events:
+                    await _send_json_safe(
+                        websocket,
+                        {
+                            "type": "prediction",
+                            "session_id": session.session_id,
+                            "window_index": segment["window_index"],
+                            "start": segment["start"],
+                            "end": segment["end"],
+                            "valid_duration": segment["valid_duration"],
+                            "is_partial": segment["is_partial"],
+                            "result": segment["result"],
+                            "confidence": segment["confidence"],
+                            "is_deepfake": segment["is_deepfake"],
+                        },
+                    )
+                    await _send_json_safe(
+                        websocket,
+                        {
+                            "type": "progress",
+                            "session_id": session.session_id,
+                            "windows_completed": len(session.segment_predictions),
+                            "failed_windows": len(session.failed_windows),
+                            "received_duration": session.window_buffer.total_received_duration_seconds,
+                            "queue_depth": session.window_queue.qsize(),
+                        },
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                err_msg = f"Window {window.window_index} inference failed: {exc}"
+                session.failed_windows.append(
+                    {"window_index": window.window_index, "error": str(exc)}
+                )
+                logger.error(
+                    "ws_unified_window_error",
+                    extra={
+                        "session_id": session.session_id,
+                        "window_index": window.window_index,
+                        "error": str(exc),
+                    },
+                )
+                if session.emit_incremental_events:
+                    await _send_json_safe(
+                        websocket,
+                        {
+                            "type": "error",
+                            "session_id": session.session_id,
+                            "window_index": window.window_index,
+                            "error_code": "INFERENCE_ERROR",
+                            "detail": err_msg,
+                        },
+                    )
+            finally:
+                session.window_queue.task_done()
+    except asyncio.CancelledError:
+        logger.info("ws_unified_worker_cancelled", extra={"session_id": session.session_id})
+        raise
+
+
+def _aggregate_deepfake_segments(session: UnifiedWSSession) -> tuple[Dict[str, Any], bool]:
+    """Aggregate incremental window predictions into the final deepfake_detection result."""
+    if not session.segment_predictions:
+        failed_payload: Dict[str, Any] = {
+            "status": "failed",
+            "error": "Deepfake detection failed.",
+        }
+        if session.failed_windows:
+            failed_payload["failed_windows"] = len(session.failed_windows)
+        return failed_payload, False
+
+    by_index: Dict[int, Dict[str, Any]] = {}
+    conflicts: list[str] = []
+    for seg in session.segment_predictions:
+        idx = int(seg.get("window_index", 0))
+        if idx not in by_index:
+            by_index[idx] = dict(seg)
+            continue
+
+        existing = by_index[idx]
+        prev_res = str(existing.get("result", "")).upper()
+        new_res = str(seg.get("result", "")).upper()
+        if prev_res != new_res:
+            conflicts.append(f"Conflicting predictions for window {idx}: {prev_res} vs {new_res}")
+            existing["conflict"] = True
+            if seg.get("is_deepfake") and not existing.get("is_deepfake"):
+                chosen = dict(seg)
+                chosen["conflict"] = True
+                by_index[idx] = chosen
+            elif not existing.get("is_deepfake"):
+                existing["result"] = "INCONCLUSIVE"
+        elif float(seg.get("confidence", 0.0)) > float(existing.get("confidence", 0.0)):
+            chosen = dict(seg)
+            if existing.get("conflict"):
+                chosen["conflict"] = True
+            by_index[idx] = chosen
+
+    ordered_segments = [by_index[k] for k in sorted(by_index.keys())]
+
+    if len(ordered_segments) == 1 and not session.failed_windows and not conflicts:
+        seg = ordered_segments[0]
+        return {
+            "status": "completed",
+            "data": {
+                "label": seg["result"],
+                "confidence": seg["confidence"],
+                "is_deepfake": seg["is_deepfake"],
+            },
+        }, True
+
+    any_fake = any(s["is_deepfake"] for s in ordered_segments)
+    if any_fake:
+        fake_confs = [s["confidence"] for s in ordered_segments if s["is_deepfake"]]
+        label = "FAKE"
+        confidence = round(max(fake_confs), 4)
+    else:
+        non_fake_labels = [str(s["result"]).upper() for s in ordered_segments]
+        label = "GENUINE" if non_fake_labels and all(lbl == "GENUINE" for lbl in non_fake_labels) else "INCONCLUSIVE"
+        confs = [s["confidence"] for s in ordered_segments]
+        confidence = round(max(confs) if confs else 0.0, 4)
+
+    data: Dict[str, Any] = {
+        "label": label,
+        "confidence": confidence,
+        "is_deepfake": any_fake,
+        "windows_processed": len(ordered_segments),
+        "failed_windows": len(session.failed_windows),
+        "segments": ordered_segments,
+    }
+    if conflicts:
+        data["conflicts"] = conflicts
+
+    return {"status": "completed", "data": data}, True
+
+
 @router.websocket("/ws/analyze")
 async def unified_websocket_analyze(websocket: WebSocket) -> None:
     """Unified WebSocket endpoint supporting deepfake_detection, risk_assessment, and combined modes."""
@@ -133,6 +310,7 @@ async def unified_websocket_analyze(websocket: WebSocket) -> None:
     await websocket.accept()
 
     session: Optional[UnifiedWSSession] = None
+    worker_task: Optional[asyncio.Task[None]] = None
 
     try:
         # Step 2: Mode Selection (start message)
@@ -224,13 +402,19 @@ async def unified_websocket_analyze(websocket: WebSocket) -> None:
         audio_format = str(config.get("audio_format", "pcm_s16le")).lower()
         language = str(config.get("language", "auto"))
 
-        if not (8000 <= sample_rate <= 48000):
+        if not (8000 <= sample_rate <= 48000) or (
+            audio_format == "pcm_s16le" and sample_rate not in SUPPORTED_SAMPLE_RATES
+        ):
             await _send_json_safe(
                 websocket,
                 {
                     "type": "error",
                     "error_code": "INVALID_SAMPLE_RATE",
-                    "detail": "sample_rate must be between 8000 and 48000 Hz.",
+                    "detail": (
+                        f"Unsupported sample_rate {sample_rate} for pcm_s16le. Supported: {sorted(SUPPORTED_SAMPLE_RATES)}"
+                        if audio_format == "pcm_s16le"
+                        else "sample_rate must be between 8000 and 48000 Hz."
+                    ),
                 },
             )
             await websocket.close(code=1003)
@@ -289,6 +473,42 @@ async def unified_websocket_analyze(websocket: WebSocket) -> None:
                 await websocket.close(code=1008)
                 return
 
+            use_incremental = (
+                audio_format == "pcm_s16le"
+                and mode in ("deepfake_detection", "combined")
+            )
+            try:
+                window_buffer = (
+                    AudioWindowBuffer(
+                        sample_rate=sample_rate,
+                        channels=channels,
+                        audio_format=audio_format,
+                        window_duration_seconds=settings.ws_default_window_duration_seconds,
+                        max_buffer_bytes=settings.ws_max_buffer_bytes,
+                        max_audio_duration_seconds=settings.ws_max_audio_duration_seconds,
+                        pad_partial_window=False,
+                    )
+                    if use_incremental
+                    else None
+                )
+            except AudioBufferError as exc:
+                await _send_json_safe(
+                    websocket,
+                    {
+                        "type": "error",
+                        "session_id": session_id,
+                        "error_code": exc.code,
+                        "detail": exc.message,
+                    },
+                )
+                await websocket.close(code=1003)
+                return
+            window_queue: Optional[asyncio.Queue[Optional[AudioWindow]]] = (
+                asyncio.Queue(maxsize=settings.ws_queue_maxsize)
+                if use_incremental
+                else None
+            )
+
             session = UnifiedWSSession(
                 session_id=session_id,
                 request_id=request_id,
@@ -298,6 +518,8 @@ async def unified_websocket_analyze(websocket: WebSocket) -> None:
                 audio_format=audio_format,
                 language=language,
                 chunk_duration_ms=chunk_duration_ms,
+                window_buffer=window_buffer,
+                window_queue=window_queue,
             )
             _active_sessions[session_id] = session
 
@@ -310,6 +532,9 @@ async def unified_websocket_analyze(websocket: WebSocket) -> None:
                 "status": "ready",
             },
         )
+
+        if session.window_queue is not None:
+            worker_task = asyncio.create_task(_unified_window_worker(websocket, session))
 
         # Step 3: Audio Streaming
         while True:
@@ -362,7 +587,59 @@ async def unified_websocket_analyze(websocket: WebSocket) -> None:
                     await websocket.close(code=1009)
                     return
 
-                session.append_chunk(chunk)
+                if session.window_buffer is not None and session.window_queue is not None:
+                    try:
+                        windows = session.window_buffer.append(chunk)
+                    except AudioBufferError as exc:
+                        await _send_json_safe(
+                            websocket,
+                            {
+                                "type": "error",
+                                "session_id": session.session_id,
+                                "error_code": exc.code,
+                                "detail": exc.message,
+                            },
+                        )
+                        await websocket.close(code=1009 if exc.code == "BUFFER_LIMIT_EXCEEDED" else 1003)
+                        return
+
+                    session.append_chunk(chunk, write_spool=(session.mode != "deepfake_detection"))
+                    for w in windows:
+                        await session.window_queue.put(w)
+                        await _send_json_safe(
+                            websocket,
+                            {
+                                "type": "window_received",
+                                "session_id": session.session_id,
+                                "window_index": w.window_index,
+                                "start": w.start_seconds,
+                                "end": w.end_seconds,
+                                "queue_depth": session.window_queue.qsize(),
+                            },
+                        )
+                else:
+                    if session.audio_format == "pcm_s16le":
+                        max_pcm_bytes = int(
+                            round(
+                                session.sample_rate
+                                * session.channels
+                                * 2
+                                * settings.ws_max_audio_duration_seconds
+                            )
+                        )
+                        if session.total_bytes + len(chunk) > max_pcm_bytes:
+                            await _send_json_safe(
+                                websocket,
+                                {
+                                    "type": "error",
+                                    "session_id": session.session_id,
+                                    "error_code": "MAX_DURATION_EXCEEDED",
+                                    "detail": f"Stream exceeds maximum allowed duration of {settings.ws_max_audio_duration_seconds}s.",
+                                },
+                            )
+                            await websocket.close(code=1009)
+                            return
+                    session.append_chunk(chunk)
 
             elif "text" in message and message["text"] is not None:
                 try:
@@ -384,6 +661,22 @@ async def unified_websocket_analyze(websocket: WebSocket) -> None:
                         continue
                     session.end_received = True
                     break
+                else:
+                    detail = (
+                        "Duplicate 'start' message is not allowed after session initialization."
+                        if isinstance(ctrl, dict) and ctrl.get("type") == "start"
+                        else "Unsupported control message."
+                    )
+                    await _send_json_safe(
+                        websocket,
+                        {
+                            "type": "error",
+                            "session_id": session.session_id,
+                            "error_code": "INVALID_CONTROL_MESSAGE",
+                            "detail": detail,
+                        },
+                    )
+                    continue
 
         # Step 4: Finalization & Execution
         if not session.end_received:
@@ -402,21 +695,63 @@ async def unified_websocket_analyze(websocket: WebSocket) -> None:
             await websocket.close(code=1003)
             return
 
-        raw_audio = session.read_all()
-        try:
-            canonical_wav = _prepare_canonical_wav(session, raw_audio)
-        except AudioDecodeError as exc:
+        if session.audio_format == "pcm_s16le" and session.total_bytes < session.channels * 2:
             await _send_json_safe(
                 websocket,
                 {
                     "type": "error",
                     "session_id": session.session_id,
-                    "error_code": exc.code,
-                    "detail": exc.message,
+                    "error_code": "INVALID_PCM_DATA",
+                    "detail": (
+                        f"PCM stream ({session.total_bytes} bytes) is smaller than "
+                        f"one complete sample frame ({session.channels * 2} bytes)."
+                    ),
                 },
             )
             await websocket.close(code=1003)
             return
+
+        if session.window_buffer is not None and session.window_queue is not None:
+            # If no complete 5s window was emitted before end, evaluate the short tail quietly for final_result
+            if session.window_buffer.window_index == 0:
+                session.emit_incremental_events = False
+            tail = session.window_buffer.flush()
+            if tail is not None:
+                await session.window_queue.put(tail)
+                if session.emit_incremental_events:
+                    await _send_json_safe(
+                        websocket,
+                        {
+                            "type": "window_received",
+                            "session_id": session.session_id,
+                            "window_index": tail.window_index,
+                            "start": tail.start_seconds,
+                            "end": tail.end_seconds,
+                            "is_partial": True,
+                            "queue_depth": session.window_queue.qsize(),
+                        },
+                    )
+            await session.window_queue.put(None)
+            if worker_task is not None:
+                await worker_task
+
+        canonical_wav: Optional[bytes] = None
+        if session.mode != "deepfake_detection" or session.window_buffer is None:
+            raw_audio = session.read_all()
+            try:
+                canonical_wav = _prepare_canonical_wav(session, raw_audio)
+            except AudioDecodeError as exc:
+                await _send_json_safe(
+                    websocket,
+                    {
+                        "type": "error",
+                        "session_id": session.session_id,
+                        "error_code": exc.code,
+                        "detail": exc.message,
+                    },
+                )
+                await websocket.close(code=1003)
+                return
 
         results: Dict[str, Any] = {}
 
@@ -430,20 +765,27 @@ async def unified_websocket_analyze(websocket: WebSocket) -> None:
                     "status": "running",
                 },
             )
-            try:
-                async with concurrency_manager.acquire_slot():
-                    data = await asyncio.wait_for(
-                        _run_deepfake_pipeline(canonical_wav, session.request_id),
-                        timeout=settings.ws_processing_timeout_seconds,
-                    )
-                results["deepfake_detection"] = {"status": "completed", "data": data}
-                overall_status = "completed"
-            except Exception as exc:
-                logger.error("ws_deepfake_failed", extra={"session_id": session.session_id, "error": str(exc)})
-                results["deepfake_detection"] = {"status": "failed", "error": "Deepfake detection failed."}
-                overall_status = "failed"
+            if session.window_buffer is not None:
+                df_result, df_ok = _aggregate_deepfake_segments(session)
+                results["deepfake_detection"] = df_result
+                overall_status = "completed" if df_ok else "failed"
+            else:
+                assert canonical_wav is not None
+                try:
+                    async with concurrency_manager.acquire_slot():
+                        data = await asyncio.wait_for(
+                            _run_deepfake_pipeline(canonical_wav, session.request_id),
+                            timeout=settings.ws_processing_timeout_seconds,
+                        )
+                    results["deepfake_detection"] = {"status": "completed", "data": data}
+                    overall_status = "completed"
+                except Exception as exc:
+                    logger.error("ws_deepfake_failed", extra={"session_id": session.session_id, "error": str(exc)})
+                    results["deepfake_detection"] = {"status": "failed", "error": "Deepfake detection failed."}
+                    overall_status = "failed"
 
         elif session.mode == "risk_assessment":
+            assert canonical_wav is not None
             await _send_json_safe(
                 websocket,
                 {
@@ -467,6 +809,7 @@ async def unified_websocket_analyze(websocket: WebSocket) -> None:
                 overall_status = "failed"
 
         else:  # combined
+            assert canonical_wav is not None
             await _send_json_safe(
                 websocket,
                 {
@@ -485,33 +828,49 @@ async def unified_websocket_analyze(websocket: WebSocket) -> None:
                     "status": "running",
                 },
             )
-            async with concurrency_manager.acquire_slot():
-                df_res, risk_res = await asyncio.gather(
-                    asyncio.wait_for(
-                        _run_deepfake_pipeline(canonical_wav, session.request_id),
-                        timeout=settings.ws_processing_timeout_seconds,
-                    ),
-                    asyncio.wait_for(
-                        _run_risk_pipeline(canonical_wav, session.request_id),
-                        timeout=settings.ws_processing_timeout_seconds,
-                    ),
-                    return_exceptions=True,
-                )
-
-            df_ok = not isinstance(df_res, BaseException)
-            risk_ok = not isinstance(risk_res, BaseException)
-
-            if df_ok:
-                results["deepfake_detection"] = {"status": "completed", "data": df_res}
+            if session.window_buffer is not None:
+                df_result, df_ok = _aggregate_deepfake_segments(session)
+                results["deepfake_detection"] = df_result
+                try:
+                    async with concurrency_manager.acquire_slot():
+                        risk_res = await asyncio.wait_for(
+                            _run_risk_pipeline(canonical_wav, session.request_id),
+                            timeout=settings.ws_processing_timeout_seconds,
+                        )
+                    results["risk_assessment"] = {"status": "completed", "data": risk_res}
+                    risk_ok = True
+                except Exception as exc:
+                    logger.error("ws_combined_risk_failed", extra={"session_id": session.session_id, "error": str(exc)})
+                    results["risk_assessment"] = {"status": "failed", "error": "Risk assessment failed."}
+                    risk_ok = False
             else:
-                logger.error("ws_combined_deepfake_failed", extra={"session_id": session.session_id, "error": str(df_res)})
-                results["deepfake_detection"] = {"status": "failed", "error": "Deepfake detection failed."}
+                async with concurrency_manager.acquire_slot():
+                    df_res, risk_res = await asyncio.gather(
+                        asyncio.wait_for(
+                            _run_deepfake_pipeline(canonical_wav, session.request_id),
+                            timeout=settings.ws_processing_timeout_seconds,
+                        ),
+                        asyncio.wait_for(
+                            _run_risk_pipeline(canonical_wav, session.request_id),
+                            timeout=settings.ws_processing_timeout_seconds,
+                        ),
+                        return_exceptions=True,
+                    )
 
-            if risk_ok:
-                results["risk_assessment"] = {"status": "completed", "data": risk_res}
-            else:
-                logger.error("ws_combined_risk_failed", extra={"session_id": session.session_id, "error": str(risk_res)})
-                results["risk_assessment"] = {"status": "failed", "error": "Risk assessment failed."}
+                df_ok = not isinstance(df_res, BaseException)
+                risk_ok = not isinstance(risk_res, BaseException)
+
+                if df_ok:
+                    results["deepfake_detection"] = {"status": "completed", "data": df_res}
+                else:
+                    logger.error("ws_combined_deepfake_failed", extra={"session_id": session.session_id, "error": str(df_res)})
+                    results["deepfake_detection"] = {"status": "failed", "error": "Deepfake detection failed."}
+
+                if risk_ok:
+                    results["risk_assessment"] = {"status": "completed", "data": risk_res}
+                else:
+                    logger.error("ws_combined_risk_failed", extra={"session_id": session.session_id, "error": str(risk_res)})
+                    results["risk_assessment"] = {"status": "failed", "error": "Risk assessment failed."}
 
             if df_ok and risk_ok:
                 overall_status = "completed"
@@ -535,6 +894,12 @@ async def unified_websocket_analyze(websocket: WebSocket) -> None:
         if session is not None:
             logger.info("ws_client_disconnected", extra={"session_id": session.session_id})
     finally:
+        if worker_task is not None and not worker_task.done():
+            worker_task.cancel()
+            try:
+                await worker_task
+            except (asyncio.CancelledError, Exception):
+                pass
         if session is not None:
             session.close()
             async with _sessions_lock:

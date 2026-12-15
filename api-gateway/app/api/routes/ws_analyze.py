@@ -12,6 +12,7 @@ from app.core.config import settings
 from app.core.security import extract_ws_api_key, validate_api_key
 from app.services.audio_window_buffer import AudioBufferError
 from app.services.streaming_session import (
+    MaxSessionsExceededError,
     StreamingSession,
     build_completion_payload,
     run_window_inference,
@@ -45,7 +46,10 @@ async def _inference_worker(
                 break
 
             try:
-                segment = await run_window_inference(session, window, cloud_client=cloud_client)
+                segment = await asyncio.wait_for(
+                    run_window_inference(session, window, cloud_client=cloud_client),
+                    timeout=settings.ws_processing_timeout_seconds,
+                )
                 await _send_json_safe(
                     websocket,
                     {
@@ -70,6 +74,8 @@ async def _inference_worker(
                         "queue_depth": session.queue.qsize(),
                     },
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 err_msg = f"Window {window.window_index} inference failed: {exc}"
                 session.errors.append(err_msg)
@@ -82,6 +88,7 @@ async def _inference_worker(
                     {
                         "type": "error",
                         "session_id": session.session_id,
+                        "window_index": window.window_index,
                         "error_code": "INFERENCE_ERROR",
                         "detail": err_msg,
                     },
@@ -141,9 +148,40 @@ async def websocket_analyze(websocket: WebSocket) -> None:
 
         session_id = str(init_msg.get("session_id") or f"ws_{uuid.uuid4().hex[:12]}")
         audio_format = str(init_msg.get("audio_format") or "pcm_s16le")
-        sample_rate = int(init_msg.get("sample_rate") or 16000)
-        channels = int(init_msg.get("channels") or 1)
-        window_duration = float(init_msg.get("window_duration") or settings.ws_default_window_duration_seconds)
+        try:
+            raw_sr = init_msg.get("sample_rate")
+            raw_ch = init_msg.get("channels")
+            raw_wd = init_msg.get("window_duration")
+            sample_rate = int(16000 if raw_sr is None else raw_sr)
+            channels = int(1 if raw_ch is None else raw_ch)
+            window_duration = float(
+                settings.ws_default_window_duration_seconds if raw_wd is None else raw_wd
+            )
+        except (TypeError, ValueError):
+            await _send_json_safe(
+                websocket,
+                {
+                    "type": "error",
+                    "session_id": session_id,
+                    "error_code": "INVALID_CONFIG",
+                    "detail": "sample_rate, channels, and window_duration must be valid numbers.",
+                },
+            )
+            await websocket.close(code=1003)
+            return
+
+        if window_duration <= 0 or window_duration > settings.ws_max_audio_duration_seconds:
+            await _send_json_safe(
+                websocket,
+                {
+                    "type": "error",
+                    "session_id": session_id,
+                    "error_code": "INVALID_CONFIG",
+                    "detail": f"window_duration must be > 0 and <= {settings.ws_max_audio_duration_seconds}s.",
+                },
+            )
+            await websocket.close(code=1003)
+            return
 
         try:
             session = await session_manager.create_session(
@@ -153,6 +191,13 @@ async def websocket_analyze(websocket: WebSocket) -> None:
                 audio_format=audio_format,
                 window_duration=window_duration,
             )
+        except MaxSessionsExceededError as exc:
+            await _send_json_safe(
+                websocket,
+                {"type": "error", "session_id": session_id, "error_code": "MAX_SESSIONS_EXCEEDED", "detail": str(exc)},
+            )
+            await websocket.close(code=1013)
+            return
         except AudioBufferError as exc:
             await _send_json_safe(
                 websocket,
@@ -201,6 +246,7 @@ async def websocket_analyze(websocket: WebSocket) -> None:
                         "detail": "Stream idle timeout exceeded.",
                     },
                 )
+                await websocket.close(code=1008)
                 break
 
             if message.get("type") == "websocket.disconnect":
@@ -210,6 +256,18 @@ async def websocket_analyze(websocket: WebSocket) -> None:
 
             if "bytes" in message and message["bytes"] is not None:
                 chunk = message["bytes"]
+                if len(chunk) == 0:
+                    await _send_json_safe(
+                        websocket,
+                        {
+                            "type": "error",
+                            "session_id": session.session_id,
+                            "error_code": "EMPTY_CHUNK",
+                            "detail": "Empty binary audio chunk is not allowed.",
+                        },
+                    )
+                    await websocket.close(code=1003)
+                    break
                 try:
                     windows = session.buffer.append(chunk)
                 except AudioBufferError as exc:
@@ -217,6 +275,7 @@ async def websocket_analyze(websocket: WebSocket) -> None:
                         websocket,
                         {"type": "error", "session_id": session.session_id, "error_code": exc.code, "detail": exc.message},
                     )
+                    await websocket.close(code=1009 if exc.code == "BUFFER_LIMIT_EXCEEDED" else 1003)
                     break
 
                 for w in windows:
@@ -288,6 +347,22 @@ async def websocket_analyze(websocket: WebSocket) -> None:
                         },
                     )
                     break
+                else:
+                    detail = (
+                        "Duplicate 'start' message is not allowed after session initialization."
+                        if isinstance(ctrl, dict) and ctrl.get("type") == "start"
+                        else "Unsupported control message."
+                    )
+                    await _send_json_safe(
+                        websocket,
+                        {
+                            "type": "error",
+                            "session_id": session.session_id,
+                            "error_code": "INVALID_CONTROL_MESSAGE",
+                            "detail": detail,
+                        },
+                    )
+                    continue
 
     except WebSocketDisconnect:
         if session is not None:
