@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import io
 import json
 import logging
 import tempfile
+import time
 import uuid
 import wave
 from dataclasses import dataclass, field
@@ -27,6 +29,25 @@ from app.services.audio_window_buffer import (
 )
 from app.services.deepfake_service import deepfake_service
 from app.services.risk_assessment_service import risk_assessment_service
+
+logger = logging.getLogger("cfic.ws_unified")
+
+
+def _log_ws_event(level: str, event: str, **fields: Any) -> None:
+    """Emit structured JSON observability log without secrets or raw audio."""
+    payload = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "level": level,
+        "event": event,
+        **fields,
+    }
+    msg = json.dumps(payload, default=str)
+    if level == "ERROR":
+        logger.error(msg)
+    elif level == "WARNING":
+        logger.warning(msg)
+    else:
+        logger.info(msg)
 
 logger = logging.getLogger("ws_unified")
 router = APIRouter()
@@ -144,11 +165,17 @@ async def _unified_window_worker(websocket: WebSocket, session: UnifiedWSSession
                 break
 
             try:
+                _log_ws_event("INFO", "WINDOW_WORKER_STARTED", session_id=session.session_id, window_index=window.window_index)
                 async with concurrency_manager.acquire_slot():
+                    _log_ws_event("INFO", "WINDOW_CONCURRENCY_SLOT_ACQUIRED", session_id=session.session_id, window_index=window.window_index)
+                    _log_ws_event("INFO", "PELLAV2_REQUEST_SENT", session_id=session.session_id, window_index=window.window_index, byte_count=len(window.wav_bytes))
+                    t0 = time.perf_counter()
                     data = await asyncio.wait_for(
                         _run_deepfake_pipeline(window.wav_bytes, session.request_id),
                         timeout=settings.ws_processing_timeout_seconds,
                     )
+                    inf_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    _log_ws_event("INFO", "PELLAV2_INFERENCE_COMPLETED", session_id=session.session_id, window_index=window.window_index, latency_ms=inf_ms, label=data.get("label", "INCONCLUSIVE"), confidence=float(data.get("confidence", 0.0)))
                 segment = {
                     "window_index": window.window_index,
                     "start": window.start_seconds,
@@ -176,6 +203,7 @@ async def _unified_window_worker(websocket: WebSocket, session: UnifiedWSSession
                             "is_deepfake": segment["is_deepfake"],
                         },
                     )
+                    _log_ws_event("INFO", "PREDICTION_EMITTED", session_id=session.session_id, window_index=segment["window_index"], label=segment["result"], confidence=segment["confidence"], is_deepfake=segment["is_deepfake"])
                     await _send_json_safe(
                         websocket,
                         {
@@ -187,6 +215,7 @@ async def _unified_window_worker(websocket: WebSocket, session: UnifiedWSSession
                             "queue_depth": session.window_queue.qsize(),
                         },
                     )
+                    _log_ws_event("INFO", "WS_PROGRESS_EMITTED", session_id=session.session_id, windows_completed=len(session.segment_predictions), failed_windows=len(session.failed_windows))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -275,10 +304,13 @@ def _aggregate_deepfake_segments(session: UnifiedWSSession) -> tuple[Dict[str, A
 @router.websocket("/ws/analyze")
 async def unified_websocket_analyze(websocket: WebSocket) -> None:
     """Unified WebSocket endpoint supporting deepfake_detection, risk_assessment, and combined modes."""
+    _log_ws_event("INFO", "WS_CONNECTION_RECEIVED", endpoint="/ws/analyze")
     api_key = extract_ws_api_key(websocket)
     if not validate_api_key(api_key):
+        _log_ws_event("WARNING", "WS_AUTH_FAILED", endpoint="/ws/analyze", reason="missing_or_invalid_header")
         await websocket.close(code=1008)
         return
+    _log_ws_event("INFO", "WS_AUTH_SUCCESS", endpoint="/ws/analyze")
 
     async with _sessions_lock:
         if len(_active_sessions) >= settings.ws_max_concurrent_sessions:
@@ -286,6 +318,7 @@ async def unified_websocket_analyze(websocket: WebSocket) -> None:
             return
 
     await websocket.accept()
+    _log_ws_event("INFO", "WS_CONNECTION_ACCEPTED", endpoint="/ws/analyze")
 
     session: Optional[UnifiedWSSession] = None
     worker_task: Optional[asyncio.Task[None]] = None
@@ -510,6 +543,7 @@ async def unified_websocket_analyze(websocket: WebSocket) -> None:
                 "status": "ready",
             },
         )
+        _log_ws_event("INFO", "WS_SESSION_STARTED", session_id=session.session_id, request_id=session.request_id, mode=session.mode, audio_format=session.audio_format, sample_rate=session.sample_rate, channels=session.channels)
 
         if session.window_queue is not None:
             worker_task = asyncio.create_task(_unified_window_worker(websocket, session))
@@ -582,8 +616,11 @@ async def unified_websocket_analyze(websocket: WebSocket) -> None:
                         return
 
                     session.append_chunk(chunk, write_spool=(session.mode != "deepfake_detection"))
+                    _log_ws_event("INFO", "WS_AUDIO_FRAME_RECEIVED", session_id=session.session_id, request_id=session.request_id, frame_bytes=len(chunk), total_bytes=session.total_bytes, windows_extracted=len(windows))
                     for w in windows:
+                        _log_ws_event("INFO", "AUDIO_WINDOW_EXTRACTED", session_id=session.session_id, request_id=session.request_id, window_index=w.window_index, start=w.start_seconds, end=w.end_seconds, duration_seconds=w.valid_duration_seconds, byte_count=len(w.pcm_bytes), is_partial=w.is_partial)
                         await session.window_queue.put(w)
+                        _log_ws_event("INFO", "WINDOW_QUEUE_SUBMITTED", session_id=session.session_id, request_id=session.request_id, window_index=w.window_index, queue_depth=session.window_queue.qsize())
                         await _send_json_safe(
                             websocket,
                             {
@@ -695,7 +732,9 @@ async def unified_websocket_analyze(websocket: WebSocket) -> None:
                 session.emit_incremental_events = False
             tail = session.window_buffer.flush()
             if tail is not None:
+                _log_ws_event("INFO", "AUDIO_PARTIAL_WINDOW_FLUSHED", session_id=session.session_id, request_id=session.request_id, window_index=tail.window_index, start=tail.start_seconds, end=tail.end_seconds, duration_seconds=tail.valid_duration_seconds, byte_count=len(tail.pcm_bytes))
                 await session.window_queue.put(tail)
+                _log_ws_event("INFO", "WINDOW_QUEUE_SUBMITTED", session_id=session.session_id, request_id=session.request_id, window_index=tail.window_index, queue_depth=session.window_queue.qsize())
                 if session.emit_incremental_events:
                     await _send_json_safe(
                         websocket,
@@ -867,6 +906,7 @@ async def unified_websocket_analyze(websocket: WebSocket) -> None:
                 "results": results,
             },
         )
+        _log_ws_event("INFO", "FINAL_RESULT_SEND_COMPLETED", session_id=session.session_id, request_id=session.request_id, mode=session.mode, status=overall_status)
 
     except WebSocketDisconnect:
         if session is not None:
@@ -879,6 +919,7 @@ async def unified_websocket_analyze(websocket: WebSocket) -> None:
             except (asyncio.CancelledError, Exception):
                 pass
         if session is not None:
+            _log_ws_event("INFO", "WS_SESSION_CLEANUP_COMPLETED", session_id=session.session_id, request_id=session.request_id, total_bytes=session.total_bytes, windows_completed=len(session.segment_predictions), failed_windows=len(session.failed_windows))
             session.close()
             async with _sessions_lock:
                 _active_sessions.pop(session.session_id, None)
