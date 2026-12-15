@@ -34,14 +34,15 @@ class TestCanonicalDeepfakeReportBuilder:
             {"sample_rate": 16000, "channels": 1, "audio_format": "pcm_s16le"},
         )
         assert fake["final_verdict"] == {"label": "FAKE", "confidence": 0.99, "is_deepfake": True, "risk_level": "HIGH"}
-        assert fake["summary"] == {"fake_segments": 1, "genuine_segments": 0, "failed_segments": 0}
+        assert fake["summary"] == {"total_segments": 1, "processed_segments": 1, "fake_segments": 1, "genuine_segments": 0, "failed_segments": 0}
+        assert "segment_predictions" not in fake
 
         genuine = build_deepfake_report(
             [{"window_index": 0, "start": 0.0, "end": 5.0, "valid_duration": 5.0, "result": "GENUINE", "confidence": 0.91, "is_deepfake": False}],
             {"sample_rate": 16000, "channels": 1, "audio_format": "pcm_s16le"},
         )
         assert genuine["final_verdict"] == {"label": "GENUINE", "confidence": 0.91, "is_deepfake": False, "risk_level": "LOW"}
-        assert genuine["summary"] == {"fake_segments": 0, "genuine_segments": 1, "failed_segments": 0}
+        assert genuine["summary"] == {"total_segments": 1, "processed_segments": 1, "fake_segments": 0, "genuine_segments": 1, "failed_segments": 0}
 
     def test_mixed_partial_and_failed_segments(self):
         report = build_deepfake_report(
@@ -55,8 +56,9 @@ class TestCanonicalDeepfakeReportBuilder:
         assert report["final_verdict"]["label"] == "FAKE"
         assert report["audio_analysis"]["total_segments"] == 3
         assert report["audio_analysis"]["failed_segments"] == 1
-        assert [s["segment_id"] for s in report["segment_predictions"]] == [1, 2, 3]
-        assert report["segment_predictions"][1]["status"] == "failed"
+        assert [s["segment_id"] for s in report["segments"]] == [1, 2, 3]
+        assert report["segments"][1]["status"] == "FAILED"
+        assert "segment_predictions" not in report
 
     def test_all_failed_or_empty_returns_inconclusive(self):
         report = build_deepfake_report([], {"sample_rate": 16000}, failed_segments=[{"window_index": 0, "start": 0.0, "end": 5.0}])
@@ -76,10 +78,11 @@ class TestEndpointCanonicalContract:
             )
         assert resp.status_code == 200
         res = resp.json()["result"]
-        for key in ("final_verdict", "audio_analysis", "segment_predictions", "summary"):
+        for key in ("final_verdict", "audio_analysis", "segments", "summary"):
             assert key in res
+        assert "segment_predictions" not in res
         assert res["final_verdict"]["label"] == "FAKE"
-        assert len(res["segment_predictions"]) == 1
+        assert len(res["segments"]) == 1
 
     def test_ws_v1_analyze_returns_canonical_report(self):
         client = TestClient(app)
@@ -103,7 +106,8 @@ class TestEndpointCanonicalContract:
                 while True:
                     msg = ws.receive_json()
                     if msg["type"] == "completed":
-                        for key in ("final_verdict", "audio_analysis", "segment_predictions", "summary"):
+                        for key in ("final_verdict", "audio_analysis", "segments", "summary"):
                             assert key in msg
-                        assert len(msg["segment_predictions"]) == 2
+                        assert "segment_predictions" not in msg
+                        assert len(msg["segments"]) == 2
                         break

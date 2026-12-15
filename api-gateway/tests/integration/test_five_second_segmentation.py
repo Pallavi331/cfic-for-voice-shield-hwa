@@ -70,9 +70,10 @@ class TestHTTPFiveSecondSegmentation:
             )
         assert resp.status_code == 200
         res = resp.json()["result"]
-        assert len(res["segment_predictions"]) == 3
+        assert len(res["segments"]) == 3
+        assert "segment_predictions" not in res
         assert res["audio_analysis"]["total_segments"] == 3
-        assert res["summary"] == {"fake_segments": 2, "genuine_segments": 1, "failed_segments": 0}
+        assert res["summary"] == {"total_segments": 3, "processed_segments": 3, "fake_segments": 2, "genuine_segments": 1, "failed_segments": 0}
         assert res["final_verdict"]["label"] == "FAKE"
 
     def test_http_detect_30s_produces_6_segments(self):
@@ -86,6 +87,7 @@ class TestHTTPFiveSecondSegmentation:
             )
         assert resp.status_code == 200
         res = resp.json()["result"]
-        assert len(res["segment_predictions"]) == 6
+        assert len(res["segments"]) == 6
+        assert "segment_predictions" not in res
         assert mock_pella.await_count == 6
         assert res["final_verdict"]["label"] == "GENUINE"

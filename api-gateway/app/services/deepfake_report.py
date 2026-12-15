@@ -9,7 +9,7 @@ def build_deepfake_report(
     failed_segments: Optional[List[Dict[str, Any]]] = None,
     conflicts: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Build the canonical deepfake detection report with final_verdict, audio_analysis, segment_predictions, and summary."""
+    """Build the canonical deepfake detection report with final_verdict, audio_analysis, segments, and summary."""
     failed_list = failed_segments or []
     ordered_segments = sorted(segment_results, key=lambda s: int(s.get("window_index", 0)))
 
@@ -32,35 +32,43 @@ def build_deepfake_report(
             confidence = round(max(confs) if confs else 0.0, 4)
             risk_level = "LOW" if label == "GENUINE" else "MEDIUM"
 
-    segment_predictions: List[Dict[str, Any]] = []
+    segments: List[Dict[str, Any]] = []
     for s in ordered_segments:
-        segment_predictions.append({
+        dur = float(s.get("valid_duration", 0.0))
+        seg_item: Dict[str, Any] = {
             "segment_id": int(s.get("window_index", 0)) + 1,
+            "window_index": int(s.get("window_index", 0)),
             "start_time": float(s.get("start", 0.0)),
             "end_time": float(s.get("end", 0.0)),
-            "duration_seconds": float(s.get("valid_duration", 0.0)),
+            "duration": dur,
+            "is_partial": bool(s.get("is_partial", False)),
             "label": str(s.get("result", "INCONCLUSIVE")).upper(),
+            "result": str(s.get("result", "INCONCLUSIVE")).upper(),
             "confidence": float(s.get("confidence", 0.0)),
             "is_deepfake": bool(s.get("is_deepfake", False)),
-            "status": "completed",
-        })
+            "status": "COMPLETED",
+        }
+        if s.get("conflict"):
+            seg_item["conflict"] = True
+        segments.append(seg_item)
 
     for fw in failed_list:
         start_t = float(fw.get("start", 0.0))
         end_t = float(fw.get("end", 0.0))
-        segment_predictions.append({
+        segments.append({
             "segment_id": int(fw.get("window_index", 0)) + 1,
+            "window_index": int(fw.get("window_index", 0)),
             "start_time": start_t,
             "end_time": end_t,
-            "duration_seconds": round(max(0.0, end_t - start_t), 4),
+            "duration": round(max(0.0, end_t - start_t), 4),
             "label": "FAILED",
             "confidence": None,
             "is_deepfake": None,
-            "status": "failed",
+            "status": "FAILED",
             "error_code": str(fw.get("error_code", "INFERENCE_ERROR")),
         })
 
-    segment_predictions.sort(key=lambda item: (item["start_time"], item["segment_id"]))
+    segments.sort(key=lambda item: (item["start_time"], item["segment_id"]))
 
     fake_count = sum(1 for s in ordered_segments if s.get("is_deepfake"))
     genuine_count = sum(
@@ -69,7 +77,7 @@ def build_deepfake_report(
     )
     total_duration = float(
         audio_metadata.get("total_duration_seconds")
-        or max((s["end_time"] for s in segment_predictions), default=0.0)
+        or max((s["end_time"] for s in segments), default=0.0)
     )
 
     data: Dict[str, Any] = {
@@ -84,7 +92,7 @@ def build_deepfake_report(
         },
         "audio_analysis": {
             "total_duration_seconds": total_duration,
-            "total_segments": len(segment_predictions),
+            "total_segments": len(segments),
             "processed_segments": len(ordered_segments),
             "failed_segments": len(failed_list),
             "window_duration_seconds": float(audio_metadata.get("window_duration_seconds", 5.0)),
@@ -92,15 +100,16 @@ def build_deepfake_report(
             "channels": int(audio_metadata.get("channels", 1)),
             "audio_format": str(audio_metadata.get("audio_format", "pcm_s16le")),
         },
-        "segment_predictions": segment_predictions,
+        "segments": segments,
         "summary": {
+            "total_segments": len(segments),
+            "processed_segments": len(ordered_segments),
             "fake_segments": fake_count,
             "genuine_segments": genuine_count,
             "failed_segments": len(failed_list),
         },
         "windows_processed": len(ordered_segments),
         "failed_windows": len(failed_list),
-        "segments": ordered_segments,
     }
     if conflicts:
         data["conflicts"] = conflicts

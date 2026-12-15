@@ -368,7 +368,7 @@ async def websocket_analyze(websocket: WebSocket) -> None:
                     )
                     completion["final_verdict"] = canonical_report["final_verdict"]
                     completion["audio_analysis"] = canonical_report["audio_analysis"]
-                    completion["segment_predictions"] = canonical_report["segment_predictions"]
+                    completion["segments"] = canonical_report["segments"]
                     completion["summary"] = canonical_report["summary"]
                     await _send_json_safe(websocket, completion)
                     logger.info(
