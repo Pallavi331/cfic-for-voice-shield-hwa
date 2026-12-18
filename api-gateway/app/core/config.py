@@ -61,6 +61,20 @@ class Settings(BaseSettings):
     ws_max_concurrent_sessions: int = 50
     ws_default_window_duration_seconds: float = 5.0
 
+    # Firebase Authentication & RBAC Settings
+    firebase_project_id: str = ""
+    firebase_credentials_path: str = ""
+    firebase_credentials_json: str = ""
+    firebase_check_revoked: bool = True
+    ws_ticket_ttl_seconds: int = 60
+
+    # PostgreSQL Persistence & Connection Pooling
+    database_url: str = "postgresql+asyncpg://cfic_user:CHANGE_ME@localhost:5432/cfic_voiceshield"
+    db_pool_size: int = 10
+    db_max_overflow: int = 20
+    db_pool_timeout: int = 30
+    db_pool_recycle: int = 1800
+
     model_config = SettingsConfigDict(
         env_prefix="CFIC_",
         env_file=".env",

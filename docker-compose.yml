@@ -20,10 +20,34 @@ services:
       - CFIC_PELLA_BASE_URL=http://model-pellav2:8321
       - CFIC_RIAS_SERVICE_URL=http://model-rias-gemma:8331
       - CFIC_RIAS_TIMEOUT_SECONDS=30.0
+      - CFIC_DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-cfic_user}:${POSTGRES_PASSWORD:-CHANGE_ME}@postgres:5432/${POSTGRES_DB:-cfic_voiceshield}
     depends_on:
-      - cloud-inference-orchestrator
+      postgres:
+        condition: service_healthy
+      cloud-inference-orchestrator:
+        condition: service_started
     networks:
       - cfic-public-network
+      - cfic-internal-network
+
+  # ============================================================================
+  # 1b. PostgreSQL Database (Primary Application Persistence)
+  # ============================================================================
+  postgres:
+    image: postgres:16-alpine
+    container_name: cfic-postgres
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB:-cfic_voiceshield}
+      - POSTGRES_USER=${POSTGRES_USER:-cfic_user}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-CHANGE_ME}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cfic_user} -d ${POSTGRES_DB:-cfic_voiceshield}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
       - cfic-internal-network
 
   # ============================================================================
@@ -179,6 +203,8 @@ services:
 
 volumes:
   huggingface-cache:
+    driver: local
+  postgres-data:
     driver: local
 
 networks:

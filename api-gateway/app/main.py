@@ -2,6 +2,7 @@
 
 import uuid
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from app.api.routes import router
 from app.api.routes.ws_analyze import router as ws_analyze_router
@@ -21,6 +22,17 @@ app = FastAPI(
     ),
     docs_url="/docs",
     redoc_url="/redoc",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+        "https://voice-shield.yuvatejasainadh.me",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 
@@ -93,3 +105,11 @@ app.include_router(router, prefix="/v1")
 app.include_router(api_v1_router, prefix="/api/v1")
 app.include_router(ws_analyze_router)
 app.include_router(ws_unified_router)
+
+
+@app.on_event("shutdown")
+async def on_shutdown() -> None:
+    """Dispose PostgreSQL connection pool on application shutdown."""
+    from app.db.database import dispose_db
+
+    await dispose_db()
