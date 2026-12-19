@@ -187,6 +187,19 @@ class LegacyTranscriptionClient:
         self, audio: bytes, filename: str = "audio.wav", content_type: str = "audio/wav"
     ) -> dict[str, Any]:
         start = time.perf_counter()
+        if len(audio) < 100:
+            return {
+                "status": "skipped",
+                "text": "",
+                "language": None,
+                "model_version": None,
+                "error": None,
+                "latency_ms": 0.0,
+            }
+
+        if settings.groq_api_key:
+            return await self._transcribe_groq(audio, filename, content_type, start)
+
         if not self.base_url:
             return {
                 "status": "not_configured",
@@ -240,6 +253,54 @@ class LegacyTranscriptionClient:
                 "model_version": None,
                 "error": f"Transcription request failed: {type(exc).__name__}",
                 "latency_ms": elapsed_ms,
+            }
+
+    async def _transcribe_groq(
+        self, audio: bytes, filename: str, content_type: str, start: float
+    ) -> dict[str, Any]:
+        endpoint = "https://api.groq.com/openai/v1/audio/transcriptions"
+        headers = {"Authorization": f"Bearer {settings.groq_api_key}"}
+        files = {"file": (filename, audio, content_type)}
+        data = {"model": settings.asr_api_model, "response_format": "verbose_json"}
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(endpoint, headers=headers, files=files, data=data)
+                elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+                if response.status_code != 200:
+                    return {
+                        "status": "error",
+                        "text": None,
+                        "language": None,
+                        "model_version": settings.asr_api_model,
+                        "error": f"Groq ASR HTTP {response.status_code}",
+                        "latency_ms": elapsed_ms,
+                    }
+                body = response.json()
+                return {
+                    "status": "success",
+                    "text": body.get("text", ""),
+                    "language": body.get("language"),
+                    "model_version": settings.asr_api_model,
+                    "error": None,
+                    "latency_ms": elapsed_ms,
+                }
+        except httpx.TimeoutException:
+            return {
+                "status": "timeout",
+                "text": None,
+                "language": None,
+                "model_version": settings.asr_api_model,
+                "error": "Groq ASR request timed out",
+                "latency_ms": round((time.perf_counter() - start) * 1000, 2),
+            }
+        except Exception as exc:
+            return {
+                "status": "error",
+                "text": None,
+                "language": None,
+                "model_version": settings.asr_api_model,
+                "error": f"Groq ASR failed: {type(exc).__name__}",
+                "latency_ms": round((time.perf_counter() - start) * 1000, 2),
             }
 
 
