@@ -52,6 +52,14 @@ class Settings(BaseSettings):
     rias_timeout_seconds: float = 30.0
     request_timeout_seconds: float = 60.0
 
+    # External fast APIs (Groq / OpenAI-compatible) for low-latency ASR & RIAS
+    groq_api_key: str = ""
+    asr_api_model: str = "whisper-large-v3-turbo"
+    llm_api_key: str = ""
+    llm_base_url: str = "https://api.groq.com/openai/v1"
+    llm_model: str = "llama-3.1-8b-instant"
+    llm_timeout_seconds: float = 10.0
+
     # WebSocket Streaming Settings
     ws_max_audio_duration_seconds: float = 300.0
     ws_max_buffer_bytes: int = 10 * 1024 * 1024  # 10 MiB per session buffer
